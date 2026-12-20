@@ -93,12 +93,17 @@ cp "Resources/menubar-18.png" "$resources_dir/menubar-18.png"
 cp "Resources/menubar-36@2x.png" "$resources_dir/menubar-36@2x.png"
 
 if command -v codesign >/dev/null 2>&1; then
-    echo "== Ad-hoc signing $app_dir"
-    if codesign --force --deep --sign - "$app_dir" 2>/dev/null; then
-        codesign --verify --strict "$app_dir" 2>/dev/null || true
-        echo "Signed $app_dir (ad-hoc)"
+    echo "== Ad-hoc signing $app_dir (hardened runtime)"
+    if codesign --force --deep --options runtime --sign - "$app_dir"; then
+        codesign --verify --strict "$app_dir"
+        if ! codesign -dv --verbose=4 "$app_dir" 2>&1 | grep -qi "runtime"; then
+            echo "Error: codesign did not record hardened runtime flag on $app_dir" >&2
+            exit 1
+        fi
+        echo "Signed $app_dir (ad-hoc, hardened runtime)"
     else
-        echo "Warning: ad-hoc codesign could not complete in this environment; continuing unsigned." >&2
+        echo "Error: hardened runtime codesign failed for $app_dir" >&2
+        exit 1
     fi
 fi
 

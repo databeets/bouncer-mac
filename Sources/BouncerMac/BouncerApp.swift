@@ -2,14 +2,10 @@ import AppKit
 import Foundation
 import SwiftUI
 
-enum ServiceAction: String, Sendable {
-    case start
-    case restart
-}
-
 enum ConnectionState: Equatable, Sendable {
     case connecting
     case connected
+    case stale(String)
     case offline(String)
 
     var isConnected: Bool {
@@ -17,13 +13,34 @@ enum ConnectionState: Equatable, Sendable {
         return false
     }
 
+    var isStale: Bool {
+        if case .stale = self { return true }
+        return false
+    }
+
+    var hasDisplayableData: Bool {
+        switch self {
+        case .connected, .stale:
+            return true
+        case .connecting, .offline:
+            return false
+        }
+    }
+
     var pillLabel: String {
         switch self {
         case .connecting: return "Connecting"
         case .connected: return "Connected"
+        case .stale: return "Stale"
         case .offline: return "Offline"
         }
     }
+}
+
+enum AlertLevel: Equatable, Sendable {
+    case none
+    case attention
+    case critical
 }
 
 @MainActor
@@ -32,9 +49,16 @@ final class BouncerAppModel {
     static let shared = BouncerAppModel()
 
     let api: BouncerAPI
+    private let homeDirectory: String
+    private let openURLHandler: @MainActor (URL) -> Bool
 
     private(set) var overview: OverviewResponse?
+    private(set) var health: HealthResponse?
     private(set) var connectionState: ConnectionState = .connecting
+    private(set) var consecutivePollFailures = 0
+    private(set) var alertLevel: AlertLevel = .none
+    private(set) var isPopoverOpen = false
+    private(set) var serviceManager: ServiceManagerKind
     private(set) var isRefreshing = false
     private(set) var refreshingProviders: Set<String> = []
     private(set) var updatingGrants: Set<String> = []
@@ -44,9 +68,18 @@ final class BouncerAppModel {
     private(set) var errorBanner: String?
 
     private var pollTask: Task<Void, Never>?
+    private var pollInFlight = false
 
-    init(api: BouncerAPI = BouncerAPI()) {
+    init(
+        api: BouncerAPI = BouncerAPI(),
+        homeDirectory: String = NSHomeDirectory(),
+        serviceManager: ServiceManagerKind? = nil,
+        openURLHandler: (@MainActor (URL) -> Bool)? = nil
+    ) {
         self.api = api
+        self.homeDirectory = homeDirectory
+        self.serviceManager = serviceManager ?? ServiceLauncher.detectServiceManager(homeDirectory: homeDirectory)
+        self.openURLHandler = openURLHandler ?? { NSWorkspace.shared.open($0) }
     }
 
     var socketPath: String {
@@ -55,6 +88,10 @@ final class BouncerAppModel {
 
     var isConnected: Bool {
         connectionState.isConnected
+    }
+
+    var isStale: Bool {
+        connectionState.isStale
     }
 
     var activeGrants: [GrantOverview] {
@@ -66,24 +103,36 @@ final class BouncerAppModel {
     }
 
     var hasAttentionAlert: Bool {
-        guard isConnected, let overview else { return false }
-        return overview.hasAttentionAlert
+        if isStale { return true }
+        guard isConnected else { return false }
+        return alertLevel == .attention || alertLevel == .critical
     }
 
     var hasCriticalAlert: Bool {
-        guard isConnected, let overview else { return false }
-        return overview.hasCriticalAlert
+        guard isConnected else { return false }
+        return alertLevel == .critical
+    }
+
+    var supportsHomebrewServiceControl: Bool {
+        serviceManager.supportsHomebrewActions
+    }
+
+    func setPopoverOpen(_ open: Bool) {
+        isPopoverOpen = open
+        if open {
+            serviceManager = ServiceLauncher.detectServiceManager(homeDirectory: homeDirectory)
+        }
     }
 
     func startMonitoring() {
         guard pollTask == nil else { return }
         pollTask = Task { [weak self] in
             guard let self else { return }
-            await self.refresh()
+            await self.poll(silent: true)
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(10))
                 if Task.isCancelled { break }
-                await self.refresh(silent: true)
+                await self.poll(silent: true)
             }
         }
     }
@@ -93,11 +142,48 @@ final class BouncerAppModel {
         pollTask = nil
     }
 
+    /// Lightweight poll while popover is closed (`GET /health`); full overview while open (`GET /admin/overview`).
+    func poll(silent: Bool = true) async {
+        if isPopoverOpen {
+            await refresh(silent: silent)
+        } else {
+            await refreshHealth(silent: silent)
+        }
+    }
+
+    func refreshHealth(silent: Bool = true) async {
+        if silent && pollInFlight { return }
+        pollInFlight = true
+        defer { pollInFlight = false }
+
+        do {
+            let fetched = try await api.fetchHealth()
+            health = fetched
+            consecutivePollFailures = 0
+            connectionState = .connected
+            if fetched.hasCriticalAlert {
+                alertLevel = .critical
+            } else if fetched.hasAttentionAlert {
+                alertLevel = .attention
+            } else {
+                alertLevel = .none
+            }
+            if !silent {
+                errorBanner = nil
+            }
+        } catch {
+            handlePollFailure(error, silent: silent)
+        }
+    }
+
     func refresh(silent: Bool = false) async {
+        if silent && pollInFlight { return }
+        pollInFlight = true
         if !silent {
             isRefreshing = true
         }
         defer {
+            pollInFlight = false
             if !silent {
                 isRefreshing = false
             }
@@ -106,24 +192,57 @@ final class BouncerAppModel {
         do {
             let fetched = try await api.fetchOverview()
             overview = fetched
+            consecutivePollFailures = 0
             connectionState = .connected
+            if fetched.hasCriticalAlert {
+                alertLevel = .critical
+            } else if fetched.hasAttentionAlert {
+                alertLevel = .attention
+            } else {
+                alertLevel = .none
+            }
             if !silent {
                 errorBanner = nil
             }
-        } catch let socketError as UnixSocketHTTPError where socketError.isOffline {
-            overview = nil
-            connectionState = .offline(socketError.localizedDescription)
         } catch {
-            if overview == nil {
-                connectionState = .offline(error.localizedDescription)
-            } else if !silent {
-                errorBanner = error.localizedDescription
+            handlePollFailure(error, silent: silent)
+        }
+    }
+
+    private func handlePollFailure(_ error: Error, silent: Bool) {
+        consecutivePollFailures += 1
+        let sanitizedError = sanitizeDisplayText(error.localizedDescription, maxLength: 160)
+
+        if let socketError = error as? UnixSocketHTTPError {
+            if socketError.isOffline {
+                overview = nil
+                health = nil
+                alertLevel = .none
+                connectionState = .offline(sanitizedError)
+                return
             }
+            if case .untrustedSocket = socketError {
+                overview = nil
+                health = nil
+                alertLevel = .none
+                connectionState = .offline(sanitizedError)
+                errorBanner = sanitizedError
+                return
+            }
+        }
+
+        if overview == nil && health == nil {
+            connectionState = .offline(sanitizedError)
+        } else if consecutivePollFailures >= 2 {
+            connectionState = .stale(sanitizedError)
+        } else if !silent {
+            errorBanner = sanitizedError
         }
     }
 
     func updateGrantMode(grant: GrantOverview, to newMode: GrantMode) async {
         guard grant.mode != newMode else { return }
+        guard newMode.isKnown else { return }
         guard !updatingGrants.contains(grant.grantId) else { return }
 
         updatingGrants.insert(grant.grantId)
@@ -146,6 +265,7 @@ final class BouncerAppModel {
                     allowedTools: item.allowedTools,
                     allowedProviders: item.allowedProviders,
                     mode: newMode,
+                    effectiveMode: item.effectiveMode,
                     createdAt: item.createdAt,
                     expiresAt: item.expiresAt,
                     expiresInSeconds: item.expiresInSeconds,
@@ -174,7 +294,7 @@ final class BouncerAppModel {
             await refresh(silent: true)
         } catch {
             overview = previousOverview
-            errorBanner = error.localizedDescription
+            errorBanner = sanitizeDisplayText(error.localizedDescription, maxLength: 160)
         }
     }
 
@@ -188,10 +308,11 @@ final class BouncerAppModel {
 
         do {
             _ = try await api.refreshProvider(name: provider.provider, owner: provider.owner)
-            statusBanner = "Refreshed \(provider.provider)"
+            let safeName = sanitizeDisplayText(provider.provider, maxLength: 60)
+            statusBanner = "Refreshed \(safeName)"
             await refresh(silent: true)
         } catch {
-            errorBanner = error.localizedDescription
+            errorBanner = sanitizeDisplayText(error.localizedDescription, maxLength: 160)
         }
     }
 
@@ -204,24 +325,33 @@ final class BouncerAppModel {
 
         do {
             let login = try await api.mintUILoginCode()
-            guard let url = URL(string: login.loginUrl) else {
-                errorBanner = "Invalid login URL returned by bouncer"
+            guard let url = validateLoginURL(login.loginUrl) else {
+                errorBanner = "Refused unsafe login URL returned by bouncer"
                 return
             }
-            NSWorkspace.shared.open(url)
+            _ = openURLHandler(url)
         } catch {
-            errorBanner = error.localizedDescription
+            errorBanner = sanitizeDisplayText(error.localizedDescription, maxLength: 160)
         }
     }
 
     func manageBrewService(_ action: ServiceAction) async {
         guard !isManagingService else { return }
+        serviceManager = ServiceLauncher.detectServiceManager(homeDirectory: homeDirectory)
+        guard serviceManager.supportsHomebrewActions else {
+            errorBanner = sanitizeDisplayText(
+                "Service is \(serviceManager.statusDescription); refusing to run Homebrew services.",
+                maxLength: 160
+            )
+            return
+        }
+
         isManagingService = true
         errorBanner = nil
         statusBanner = action == .start ? "Starting bouncer service…" : "Restarting bouncer service…"
         defer { isManagingService = false }
 
-        let result = await Self.runBrewServices(action: action)
+        let result = await ServiceLauncher.runBrewServices(action: action, homeDirectory: homeDirectory)
         if result.exitCode == 0 {
             // Give bouncer a moment to bind bouncer.sock before polling
             try? await Task.sleep(for: .milliseconds(700))
@@ -237,54 +367,8 @@ final class BouncerAppModel {
             }
         } else {
             statusBanner = nil
-            errorBanner = result.output.isEmpty
-                ? "brew services \(action.rawValue) failed (exit \(result.exitCode))"
-                : result.output
-        }
-    }
-
-    private struct ProcessResult: Sendable {
-        let exitCode: Int32
-        let output: String
-    }
-
-    private static func runBrewServices(action: ServiceAction) async -> ProcessResult {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let brewCandidates = [
-                    "/opt/homebrew/bin/brew",
-                    "/usr/local/bin/brew",
-                ]
-                let brewPath = brewCandidates.first { FileManager.default.isExecutableFile(atPath: $0) }
-
-                let process = Process()
-                if let brewPath {
-                    process.executableURL = URL(fileURLWithPath: brewPath)
-                    process.arguments = ["services", action.rawValue, "databeets/tap/bouncer"]
-                } else {
-                    process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-                    process.arguments = ["brew", "services", action.rawValue, "databeets/tap/bouncer"]
-                }
-
-                let pipe = Pipe()
-                process.standardOutput = pipe
-                process.standardError = pipe
-
-                do {
-                    try process.run()
-                    process.waitUntilExit()
-                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                    let text = String(data: data, encoding: .utf8)?
-                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    continuation.resume(
-                        returning: ProcessResult(exitCode: process.terminationStatus, output: text)
-                    )
-                } catch {
-                    continuation.resume(
-                        returning: ProcessResult(exitCode: -1, output: error.localizedDescription)
-                    )
-                }
-            }
+            let fallback = "brew services \(action.rawValue) failed (exit \(result.exitCode))"
+            errorBanner = result.output.isEmpty ? fallback : sanitizeDisplayText(result.output, maxLength: 160)
         }
     }
 }
@@ -346,6 +430,9 @@ private struct BouncerMenuBarLabel: View {
     }
 
     private var accessibilityText: String {
+        if model.isStale {
+            return "bouncer (Stale)"
+        }
         if !model.isConnected {
             return "bouncer (Offline)"
         }

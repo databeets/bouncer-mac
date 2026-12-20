@@ -1,18 +1,58 @@
 import Foundation
 
-public enum GrantMode: String, Codable, CaseIterable, Sendable, Identifiable {
+public enum GrantMode: Equatable, Hashable, Sendable, Identifiable {
     case readonly
     case shadow
     case live
+    case unknown(String)
+
+    public static let standardCases: [GrantMode] = [.readonly, .shadow, .live]
+
+    public var rawValue: String {
+        switch self {
+        case .readonly: return "readonly"
+        case .shadow: return "shadow"
+        case .live: return "live"
+        case .unknown(let value): return value
+        }
+    }
+
+    public init(rawValue: String) {
+        switch rawValue.lowercased() {
+        case "readonly": self = .readonly
+        case "shadow": self = .shadow
+        case "live": self = .live
+        default: self = .unknown(rawValue)
+        }
+    }
 
     public var id: String { rawValue }
+
+    public var isKnown: Bool {
+        if case .unknown = self { return false }
+        return true
+    }
 
     public var shortLabel: String {
         switch self {
         case .readonly: return "RO"
         case .shadow: return "Shadow"
         case .live: return "Live"
+        case .unknown(let value): return sanitizeDisplayText(value, maxLength: 18)
         }
+    }
+}
+
+extension GrantMode: Codable {
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
     }
 }
 
@@ -177,6 +217,7 @@ public struct GrantOverview: Codable, Sendable, Equatable, Identifiable {
     public let allowedTools: [String]
     public let allowedProviders: [String]
     public let mode: GrantMode
+    public let effectiveMode: GrantMode?
     public let createdAt: Double?
     public let expiresAt: Double?
     public let expiresInSeconds: Double?
@@ -209,6 +250,7 @@ public struct GrantOverview: Codable, Sendable, Equatable, Identifiable {
         case allowedTools = "allowed_tools"
         case allowedProviders = "allowed_providers"
         case mode
+        case effectiveMode = "effective_mode"
         case createdAt = "created_at"
         case expiresAt = "expires_at"
         case expiresInSeconds = "expires_in_seconds"
@@ -229,6 +271,7 @@ public struct GrantOverview: Codable, Sendable, Equatable, Identifiable {
         allowedTools: [String] = [],
         allowedProviders: [String] = [],
         mode: GrantMode,
+        effectiveMode: GrantMode? = nil,
         createdAt: Double? = nil,
         expiresAt: Double? = nil,
         expiresInSeconds: Double? = nil,
@@ -247,6 +290,7 @@ public struct GrantOverview: Codable, Sendable, Equatable, Identifiable {
         self.allowedTools = allowedTools
         self.allowedProviders = allowedProviders
         self.mode = mode
+        self.effectiveMode = effectiveMode
         self.createdAt = createdAt
         self.expiresAt = expiresAt
         self.expiresInSeconds = expiresInSeconds
@@ -268,6 +312,7 @@ public struct GrantOverview: Codable, Sendable, Equatable, Identifiable {
         allowedTools = try c.decodeIfPresent([String].self, forKey: .allowedTools) ?? []
         allowedProviders = try c.decodeIfPresent([String].self, forKey: .allowedProviders) ?? []
         mode = try c.decode(GrantMode.self, forKey: .mode)
+        effectiveMode = try c.decodeIfPresent(GrantMode.self, forKey: .effectiveMode)
         createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt)
         expiresAt = try c.decodeIfPresent(Double.self, forKey: .expiresAt)
         expiresInSeconds = try c.decodeIfPresent(Double.self, forKey: .expiresInSeconds)
@@ -319,6 +364,91 @@ public struct AuditSummary: Codable, Sendable, Equatable {
         needsAuth = try c.decodeIfPresent(Int.self, forKey: .needsAuth) ?? 0
         error = try c.decodeIfPresent(Int.self, forKey: .error) ?? 0
         total = try c.decodeIfPresent(Int.self, forKey: .total) ?? 0
+    }
+}
+
+public struct HealthProviderSummary: Codable, Sendable, Equatable {
+    public let provider: String
+    public let status: String
+    public let needsAuth: Bool
+    public let savePending: Bool
+    public let hasDiscoveryError: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case provider
+        case status
+        case needsAuth = "needs_auth"
+        case savePending = "save_pending"
+        case hasDiscoveryError = "has_discovery_error"
+    }
+
+    public init(
+        provider: String,
+        status: String = "unknown",
+        needsAuth: Bool = false,
+        savePending: Bool = false,
+        hasDiscoveryError: Bool = false
+    ) {
+        self.provider = provider
+        self.status = status
+        self.needsAuth = needsAuth
+        self.savePending = savePending
+        self.hasDiscoveryError = hasDiscoveryError
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? ""
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "unknown"
+        needsAuth = try c.decodeIfPresent(Bool.self, forKey: .needsAuth) ?? false
+        savePending = try c.decodeIfPresent(Bool.self, forKey: .savePending) ?? false
+        hasDiscoveryError = try c.decodeIfPresent(Bool.self, forKey: .hasDiscoveryError) ?? false
+    }
+
+    public var isCriticalAlert: Bool {
+        needsAuth || status == "missing" || status == "revoked"
+    }
+
+    public var requiresAttention: Bool {
+        isCriticalAlert || status == "expired" || status == "expiring_soon" || status == "error"
+            || savePending || hasDiscoveryError
+    }
+}
+
+public struct HealthResponse: Codable, Sendable, Equatable {
+    public let status: String
+    public let version: String?
+    public let providers: [HealthProviderSummary]
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case version
+        case providers
+    }
+
+    public init(
+        status: String = "ok",
+        version: String? = nil,
+        providers: [HealthProviderSummary] = []
+    ) {
+        self.status = status
+        self.version = version
+        self.providers = providers
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "ok"
+        version = try c.decodeIfPresent(String.self, forKey: .version)
+        providers = try c.decodeIfPresent([HealthProviderSummary].self, forKey: .providers) ?? []
+    }
+
+    public var hasCriticalAlert: Bool {
+        status == "needs_auth" || providers.contains(where: \.isCriticalAlert)
+    }
+
+    public var hasAttentionAlert: Bool {
+        hasCriticalAlert || status == "warning" || providers.contains(where: \.requiresAttention)
     }
 }
 
@@ -512,6 +642,11 @@ public struct BouncerAPI: Sendable {
 
     public var socketPath: String {
         client.socketPath
+    }
+
+    public func fetchHealth() async throws -> HealthResponse {
+        let response = try await client.send(method: "GET", path: "/health")
+        return try decodeJSON(HealthResponse.self, from: response)
     }
 
     public func fetchOverview() async throws -> OverviewResponse {

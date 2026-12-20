@@ -12,10 +12,12 @@ private struct RecordedUnixRequest: Sendable {
 }
 
 private final class MockUnixHTTPServer: @unchecked Sendable {
+    let directoryPath: String
     let socketPath: String
     private let listenFD: Int32
-    private let handler: @Sendable (RecordedUnixRequest) -> Data
-    private let queue = DispatchQueue(label: "xyz.databeets.bouncer.tests.mock-unix-server")
+    private let handler: (@Sendable (RecordedUnixRequest) -> Data)?
+    private let rawHandler: (@Sendable (Int32) -> Void)?
+    private let queue = DispatchQueue(label: "xyz.databeets.bouncer.tests.mock-unix-server", attributes: .concurrent)
     private let lock = NSLock()
     private var _requests: [RecordedUnixRequest] = []
     private var stopped = false
@@ -24,16 +26,50 @@ private final class MockUnixHTTPServer: @unchecked Sendable {
         lock.withLock { _requests }
     }
 
-    init(handler: @escaping @Sendable (RecordedUnixRequest) -> Data) throws {
-        // Keep path short so it always fits within sockaddr_un.sun_path (104 bytes on macOS)
-        let shortID = UUID().uuidString.prefix(8)
-        let path = "/tmp/bouncer-test-\(shortID).sock"
+    convenience init(
+        dirMode: mode_t = 0o700,
+        sockMode: mode_t = 0o600,
+        handler: @escaping @Sendable (RecordedUnixRequest) -> Data
+    ) throws {
+        try self.init(dirMode: dirMode, sockMode: sockMode, rawHandler: nil, requestHandler: handler)
+    }
+
+    convenience init(
+        dirMode: mode_t = 0o700,
+        sockMode: mode_t = 0o600,
+        rawHandler: @escaping @Sendable (Int32) -> Void
+    ) throws {
+        try self.init(dirMode: dirMode, sockMode: sockMode, rawHandler: rawHandler, requestHandler: nil)
+    }
+
+    private init(
+        dirMode: mode_t,
+        sockMode: mode_t,
+        rawHandler: (@Sendable (Int32) -> Void)?,
+        requestHandler: (@Sendable (RecordedUnixRequest) -> Data)?
+    ) throws {
+        // Keep path short so it always fits within sockaddr_un.sun_path (104 bytes on macOS),
+        // and use /private/tmp so the parent directory is never a symlink.
+        let shortID = UUID().uuidString.prefix(8).lowercased()
+        let dir = "/private/tmp/bnc-\(shortID)"
+        guard Darwin.mkdir(dir, dirMode) == 0 else {
+            throw NSError(domain: "MockUnixHTTPServer", code: Int(errno))
+        }
+        guard Darwin.chmod(dir, dirMode) == 0 else {
+            _ = Darwin.rmdir(dir)
+            throw NSError(domain: "MockUnixHTTPServer", code: Int(errno))
+        }
+
+        let path = "\(dir)/b.sock"
+        self.directoryPath = dir
         self.socketPath = path
-        self.handler = handler
+        self.handler = requestHandler
+        self.rawHandler = rawHandler
         _ = Darwin.unlink(path)
 
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
+            _ = Darwin.rmdir(dir)
             throw NSError(domain: "MockUnixHTTPServer", code: Int(errno))
         }
         self.listenFD = fd
@@ -56,11 +92,19 @@ private final class MockUnixHTTPServer: @unchecked Sendable {
         }
         guard bindOK == 0 else {
             _ = Darwin.close(fd)
+            _ = Darwin.rmdir(dir)
+            throw NSError(domain: "MockUnixHTTPServer", code: Int(errno))
+        }
+        guard Darwin.chmod(path, sockMode) == 0 else {
+            _ = Darwin.close(fd)
+            _ = Darwin.unlink(path)
+            _ = Darwin.rmdir(dir)
             throw NSError(domain: "MockUnixHTTPServer", code: Int(errno))
         }
         guard Darwin.listen(fd, 8) == 0 else {
             _ = Darwin.close(fd)
             _ = Darwin.unlink(path)
+            _ = Darwin.rmdir(dir)
             throw NSError(domain: "MockUnixHTTPServer", code: Int(errno))
         }
 
@@ -70,10 +114,16 @@ private final class MockUnixHTTPServer: @unchecked Sendable {
     }
 
     func stop() {
-        lock.withLock { stopped = true }
+        let alreadyStopped = lock.withLock { () -> Bool in
+            if stopped { return true }
+            stopped = true
+            return false
+        }
+        if alreadyStopped { return }
         _ = Darwin.shutdown(listenFD, SHUT_RDWR)
         _ = Darwin.close(listenFD)
         _ = Darwin.unlink(socketPath)
+        _ = Darwin.rmdir(directoryPath)
     }
 
     deinit {
@@ -97,7 +147,14 @@ private final class MockUnixHTTPServer: @unchecked Sendable {
                 break
             }
 
-            handleConnection(clientFD)
+            if let rawHandler {
+                queue.async {
+                    defer { _ = Darwin.close(clientFD) }
+                    rawHandler(clientFD)
+                }
+            } else {
+                handleConnection(clientFD)
+            }
         }
     }
 
@@ -157,6 +214,7 @@ private final class MockUnixHTTPServer: @unchecked Sendable {
         let recorded = RecordedUnixRequest(method: method, path: path, headers: headers, body: body)
         lock.withLock { _requests.append(recorded) }
 
+        guard let handler else { return }
         let responseBytes = handler(recorded)
         responseBytes.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return }
@@ -185,34 +243,71 @@ private final class MockUnixHTTPServer: @unchecked Sendable {
     }
 }
 
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value: Bool
+
+    init(_ value: Bool = false) {
+        _value = value
+    }
+
+    var value: Bool {
+        get { lock.withLock { _value } }
+        set { lock.withLock { _value = newValue } }
+    }
+}
+
 @Suite("BouncerMac Unix Socket & API Tests")
 struct BouncerMacTests {
-    @Test("Default socket path honors BOUNCER_SOCKET, XDG_STATE_HOME, and fallback")
-    func socketPathResolution() {
-        let home = "/Users/tester"
+    @Test("Default socket path honors BOUNCER_SOCKET, bouncer.toml, XDG_STATE_HOME, and fallback")
+    func socketPathResolution() throws {
+        let tmpHome = "/private/tmp/bouncer-home-\(UUID().uuidString.prefix(8))"
+        let configDir = "\(tmpHome)/.config/databeets"
+        try FileManager.default.createDirectory(atPath: configDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: tmpHome) }
 
-        let fallback = UnixSocketHTTPClient.defaultSocketPath(environment: [:], homeDirectory: home)
-        #expect(fallback == "/Users/tester/.local/state/databeets/bouncer.sock")
+        // No bouncer.toml yet -> falls back to XDG_STATE_HOME or ~/.local/state
+        let fallback = UnixSocketHTTPClient.defaultSocketPath(environment: [:], homeDirectory: tmpHome)
+        #expect(fallback == "\(tmpHome)/.local/state/databeets/bouncer.sock")
 
         let xdg = UnixSocketHTTPClient.defaultSocketPath(
             environment: ["XDG_STATE_HOME": "~/custom-state"],
-            homeDirectory: home
+            homeDirectory: tmpHome
         )
-        #expect(xdg == "/Users/tester/custom-state/databeets/bouncer.sock")
+        #expect(xdg == "\(tmpHome)/custom-state/databeets/bouncer.sock")
 
+        // Write bouncer.toml with [server] socket_path + decoy in another section + comment
+        let toml = """
+        # socket_path = "/ignored/comment.sock"
+        [providers.github]
+        socket_path = "/ignored/provider.sock"
+
+        [server]
+        host = "127.0.0.1"
+        socket_path = "~/toml-state/custom.sock" # inline comment
+        """
+        try toml.write(toFile: "\(configDir)/bouncer.toml", atomically: true, encoding: .utf8)
+
+        let fromToml = UnixSocketHTTPClient.defaultSocketPath(
+            environment: ["XDG_STATE_HOME": "/ignored-when-toml-set"],
+            homeDirectory: tmpHome
+        )
+        #expect(fromToml == "\(tmpHome)/toml-state/custom.sock")
+
+        // BOUNCER_SOCKET overrides bouncer.toml and XDG_STATE_HOME
         let override = UnixSocketHTTPClient.defaultSocketPath(
             environment: [
                 "XDG_STATE_HOME": "/ignored",
                 "BOUNCER_SOCKET": "~/run/custom-bouncer.sock",
             ],
-            homeDirectory: home
+            homeDirectory: tmpHome
         )
-        #expect(override == "/Users/tester/run/custom-bouncer.sock")
+        #expect(override == "\(tmpHome)/run/custom-bouncer.sock")
     }
 
     @Test("Missing Unix socket surfaces offline socketNotFound error")
     func missingSocketReportsOffline() async {
-        let client = UnixSocketHTTPClient(socketPath: "/tmp/bouncer-does-not-exist-\(UUID().uuidString).sock")
+        let client = UnixSocketHTTPClient(socketPath: "/private/tmp/bouncer-does-not-exist-\(UUID().uuidString)/b.sock")
         do {
             _ = try await client.send(method: "GET", path: "/admin/overview")
             Issue.record("Expected socketNotFound error")
@@ -279,6 +374,7 @@ struct BouncerMacTests {
                           "allowed_tools": ["*"],
                           "allowed_providers": ["github", "linear"],
                           "mode": "shadow",
+                          "effective_mode": "live",
                           "expires_at": null,
                           "expires_in_seconds": null,
                           "revoked": false,
@@ -364,6 +460,7 @@ struct BouncerMacTests {
         #expect(overview.activeGrants.count == 1)
         #expect(overview.activeGrants[0].displayName == "claude-code")
         #expect(overview.activeGrants[0].mode == .shadow)
+        #expect(overview.activeGrants[0].effectiveMode == .live)
         #expect(overview.activeGrants[0].lastSeenClient == "claude-code/1.0")
         #expect(overview.providers[0].canRefresh == true)
         #expect(overview.providers[0].tools.total == 14)
@@ -425,5 +522,445 @@ struct BouncerMacTests {
         #expect(BouncerFormatting.expiryCountdown(seconds: 1500) == "25m")
         #expect(BouncerFormatting.expiryCountdown(seconds: 82800) == "23h")
         #expect(BouncerFormatting.expiryCountdown(seconds: 259200) == "3d")
+    }
+
+    // MARK: - T11: Login URL validation, socket trust & text sanitization
+
+    @Test("T11: validateLoginURL accepts only strict loopback /login?code= and /#code= URLs")
+    func validateLoginURLStrictness() {
+        // Valid URLs
+        let valid = [
+            "http://127.0.0.1:8090/login?code=abc123",
+            "https://127.0.0.1:8443/login?code=one_time-code.v1~ok",
+            "http://localhost:8090/login?code=xyz",
+            "http://[::1]:8090/login?code=ipv6code",
+            "http://127.0.0.1:8090/#code=fragCode_123",
+            "https://[::1]:9000/#code=fragIPv6",
+            "http://localhost:8090/#code=fragLocal",
+        ]
+        for raw in valid {
+            #expect(validateLoginURL(raw) != nil, "Expected valid login URL: \(raw)")
+        }
+
+        // Rejected URLs
+        let invalid = [
+            "",
+            "file:///tmp/x.command",
+            "file:///Applications/Calculator.app",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "ssh://127.0.0.1:8090/login?code=1",
+            "https://evil.com/login?code=1",
+            "http://127.0.0.1.evil.com:8090/login?code=1",
+            "http://user@127.0.0.1:8090/login?code=1",
+            "http://user:pass@127.0.0.1:8090/login?code=1",
+            "http://127.0.0.1/login?code=1",
+            "http://localhost/login?code=1",
+            "http://[::1]/login?code=1",
+            "http://127.0.0.1:8090/admin?code=1",
+            "http://127.0.0.1:8090/login/extra?code=1",
+            "http://127.0.0.1:8090/login?code=1&redirect=https://evil.com",
+            "http://127.0.0.1:8090/login?other=1",
+            "http://127.0.0.1:8090/login?code=",
+            "http://127.0.0.1:8090/login?code=1#extra",
+            "http://127.0.0.1:8090/#code=1&extra=2",
+            "http://127.0.0.1:8090/?q=1#code=1",
+            "http://127.0.0.1:8090/login?code=abc\n",
+            "http://127.0.0.1:8090/login?code=abc\u{00}",
+            "http://127.0.0.1:8090\\@evil.com/login?code=1",
+        ]
+        for raw in invalid {
+            #expect(validateLoginURL(raw) == nil, "Expected invalid login URL to be rejected: \(raw)")
+        }
+    }
+
+    @Test("T11: openWebUI refuses unsafe login URLs from fake server and never calls NSWorkspace.open")
+    @MainActor
+    func openWebUIRefusesUnsafeLoginURLs() async throws {
+        let unsafePayloads = [
+            "file:///tmp/evil.command",
+            "javascript:alert(1)",
+            "https://evil.com/login?code=1",
+            "http://user@127.0.0.1:8090/login?code=1",
+        ]
+
+        for badURL in unsafePayloads {
+            let server = try MockUnixHTTPServer { _ in
+                MockUnixHTTPServer.jsonResponse(
+                    json: #"{"code":"x","login_url":"\#(badURL)"}"#
+                )
+            }
+            defer { server.stop() }
+
+            var opened: [URL] = []
+            let model = BouncerAppModel(
+                api: BouncerAPI(socketPath: server.socketPath, timeoutSeconds: 2.0),
+                serviceManager: ServiceManagerKind.none,
+                openURLHandler: { url in
+                    opened.append(url)
+                    return true
+                }
+            )
+            await model.openWebUI()
+            #expect(opened.isEmpty, "Must never open unsafe URL: \(badURL)")
+            #expect(model.errorBanner?.contains("Refused") == true)
+        }
+
+        // Valid loopback URL succeeds
+        let goodServer = try MockUnixHTTPServer { _ in
+            MockUnixHTTPServer.jsonResponse(
+                json: #"{"code":"good123","login_url":"http://127.0.0.1:8090/login?code=good123"}"#
+            )
+        }
+        defer { goodServer.stop() }
+
+        var openedGood: [URL] = []
+        let goodModel = BouncerAppModel(
+            api: BouncerAPI(socketPath: goodServer.socketPath, timeoutSeconds: 2.0),
+            serviceManager: ServiceManagerKind.none,
+            openURLHandler: { url in
+                openedGood.append(url)
+                return true
+            }
+        )
+        await goodModel.openWebUI()
+        #expect(openedGood.count == 1)
+        #expect(openedGood[0].absoluteString == "http://127.0.0.1:8090/login?code=good123")
+        #expect(goodModel.errorBanner == nil)
+    }
+
+    @Test("T11: socket in 0755 directory is refused before connect")
+    func socketInPermissiveDirectoryRefused() async throws {
+        let server = try MockUnixHTTPServer(dirMode: 0o755, sockMode: 0o600) { _ in
+            MockUnixHTTPServer.jsonResponse(json: #"{"status":"ok"}"#)
+        }
+        defer { server.stop() }
+
+        let client = UnixSocketHTTPClient(socketPath: server.socketPath, timeoutSeconds: 2.0)
+        do {
+            _ = try await client.send(method: "GET", path: "/health")
+            Issue.record("Expected untrustedSocket error for 0755 directory")
+        } catch let error as UnixSocketHTTPError {
+            if case .untrustedSocket(let detail) = error {
+                #expect(detail.contains("permissions"))
+            } else {
+                Issue.record("Expected untrustedSocket, got \(error)")
+            }
+        }
+    }
+
+    @Test("T11: socket with 0644 permissions is refused before connect")
+    func socketWithPermissiveModeRefused() async throws {
+        let server = try MockUnixHTTPServer(dirMode: 0o700, sockMode: 0o644) { _ in
+            MockUnixHTTPServer.jsonResponse(json: #"{"status":"ok"}"#)
+        }
+        defer { server.stop() }
+
+        let client = UnixSocketHTTPClient(socketPath: server.socketPath, timeoutSeconds: 2.0)
+        do {
+            _ = try await client.send(method: "GET", path: "/health")
+            Issue.record("Expected untrustedSocket error for 0644 socket")
+        } catch let error as UnixSocketHTTPError {
+            if case .untrustedSocket(let detail) = error {
+                #expect(detail.contains("permissions"))
+            } else {
+                Issue.record("Expected untrustedSocket, got \(error)")
+            }
+        }
+    }
+
+    @Test("T11: symlink socket and symlink parent directory are refused before connect")
+    func symlinkSocketAndDirectoryRefused() async throws {
+        let server = try MockUnixHTTPServer(dirMode: 0o700, sockMode: 0o600) { _ in
+            MockUnixHTTPServer.jsonResponse(json: #"{"status":"ok"}"#)
+        }
+        defer { server.stop() }
+
+        // 1. Symlink at socket path inside a 0700 directory
+        let symlinkSock = "\(server.directoryPath)/link.sock"
+        #expect(Darwin.symlink(server.socketPath, symlinkSock) == 0)
+        defer { _ = Darwin.unlink(symlinkSock) }
+
+        let sockLinkClient = UnixSocketHTTPClient(socketPath: symlinkSock, timeoutSeconds: 2.0)
+        do {
+            _ = try await sockLinkClient.send(method: "GET", path: "/health")
+            Issue.record("Expected untrustedSocket error for symlink socket")
+        } catch let error as UnixSocketHTTPError {
+            if case .untrustedSocket(let detail) = error {
+                #expect(detail.contains("symlink"))
+            } else {
+                Issue.record("Expected untrustedSocket, got \(error)")
+            }
+        }
+
+        // 2. Symlink at parent directory path
+        let symlinkDir = "/private/tmp/bnc-link-\(UUID().uuidString.prefix(8).lowercased())"
+        #expect(Darwin.symlink(server.directoryPath, symlinkDir) == 0)
+        defer { _ = Darwin.unlink(symlinkDir) }
+
+        let dirLinkClient = UnixSocketHTTPClient(socketPath: "\(symlinkDir)/b.sock", timeoutSeconds: 2.0)
+        do {
+            _ = try await dirLinkClient.send(method: "GET", path: "/health")
+            Issue.record("Expected untrustedSocket error for symlink parent directory")
+        } catch let error as UnixSocketHTTPError {
+            if case .untrustedSocket(let detail) = error {
+                #expect(detail.contains("symlink"))
+            } else {
+                Issue.record("Expected untrustedSocket, got \(error)")
+            }
+        }
+    }
+
+    @Test("T11: sanitizeDisplayText strips control, BiDi, and zero-width chars and enforces maxLength")
+    func sanitizeDisplayTextBehavior() {
+        let hostile = "safe\u{0000}\u{0007}\u{001B}\u{007F}\u{202E}txt\u{2066}\u{2069}\u{200E}\u{200F}\u{061C}\u{200B}\u{200C}\u{200D}\u{FEFF}_end"
+        #expect(sanitizeDisplayText(hostile) == "safetxt_end")
+
+        let longText = String(repeating: "A", count: 200)
+        let capped = sanitizeDisplayText(longText, maxLength: 32)
+        #expect(capped.count == 32)
+        #expect(capped.hasSuffix("…"))
+    }
+
+    // MARK: - T12: Minimal child environment
+
+    @Test("T12: ServiceLauncher.minimalEnvironment excludes DYLD_*, BASH_ENV, HOMEBREW_*")
+    func minimalChildEnvironment() {
+        let env = ServiceLauncher.minimalEnvironment(home: "/Users/tester")
+        #expect(env == [
+            "HOME": "/Users/tester",
+            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+            "LANG": "en_US.UTF-8",
+        ])
+        for key in env.keys {
+            #expect(!key.hasPrefix("DYLD_"))
+            #expect(key != "BASH_ENV")
+            #expect(!key.hasPrefix("HOMEBREW_"))
+        }
+    }
+
+    // MARK: - T21 + F8: Overall deadline, 2 MiB cap, resilient GrantMode, stale state, light polling, F8 detection
+
+    @Test("T21: trickling Unix socket peer aborts within overall request deadline")
+    func tricklingPeerAbortsWithinDeadline() async throws {
+        let server = try MockUnixHTTPServer(rawHandler: { clientFD in
+            var buf = [UInt8](repeating: 0, count: 4096)
+            _ = Darwin.recv(clientFD, &buf, buf.count, 0)
+            // Send 1 byte every 0.25s for up to 2.5s; 0.6s deadline must abort well before completion.
+            for _ in 0..<10 {
+                let sent = "X".withCString { Darwin.send(clientFD, $0, 1, 0) }
+                if sent <= 0 { break }
+                usleep(250_000)
+            }
+        })
+        defer { server.stop() }
+
+        let client = UnixSocketHTTPClient(socketPath: server.socketPath, timeoutSeconds: 0.6)
+        let start = ContinuousClock.now
+        do {
+            _ = try await client.send(method: "GET", path: "/admin/overview")
+            Issue.record("Expected timeout from trickling peer")
+        } catch let error as UnixSocketHTTPError {
+            #expect(error == .timeout)
+        }
+        let elapsed = start.duration(to: ContinuousClock.now)
+        let (sec, atto) = elapsed.components
+        let elapsedSeconds = Double(sec) + Double(atto) / 1e18
+        #expect(elapsedSeconds < 1.1, "Trickling peer held request for \(elapsedSeconds)s (limit < 1.1s)")
+    }
+
+    @Test("T21: response body exceeding 2 MiB is rejected cleanly")
+    func oversizedResponseRejected() async throws {
+        let oversizeCount = (2 * 1024 * 1024) + 4096
+        let server = try MockUnixHTTPServer(rawHandler: { clientFD in
+            var buf = [UInt8](repeating: 0, count: 4096)
+            _ = Darwin.recv(clientFD, &buf, buf.count, 0)
+            let header = "HTTP/1.1 200 OK\r\nContent-Length: \(oversizeCount)\r\nConnection: close\r\n\r\n"
+            _ = header.withCString { Darwin.send(clientFD, $0, strlen($0), 0) }
+            let chunk = [UInt8](repeating: UInt8(ascii: "A"), count: 32 * 1024)
+            var remaining = oversizeCount
+            while remaining > 0 {
+                let toSend = min(remaining, chunk.count)
+                let sent = chunk.withUnsafeBytes { rawBuf -> Int in
+                    Darwin.send(clientFD, rawBuf.baseAddress, toSend, 0)
+                }
+                if sent <= 0 { break }
+                remaining -= sent
+            }
+        })
+        defer { server.stop() }
+
+        let client = UnixSocketHTTPClient(socketPath: server.socketPath, timeoutSeconds: 5.0)
+        do {
+            _ = try await client.send(method: "GET", path: "/admin/overview")
+            Issue.record("Expected oversized response to be rejected")
+        } catch let error as UnixSocketHTTPError {
+            if case .malformedResponse(let detail) = error {
+                #expect(detail.contains("2 MiB"))
+            } else {
+                Issue.record("Expected malformedResponse, got \(error)")
+            }
+        }
+    }
+
+    @Test("T21: unknown GrantMode decodes to .unknown without breaking overview decoding")
+    func unknownGrantModeDecodesCleanly() throws {
+        let json = """
+        {
+          "providers": [],
+          "grants": [
+            {"grant_id": "a", "mode": "live"},
+            {"grant_id": "b", "mode": "deny", "effective_mode": "readonly"},
+            {"grant_id": "c", "mode": "future_custom_mode"}
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(OverviewResponse.self, from: Data(json.utf8))
+        #expect(decoded.grants.count == 3)
+        #expect(decoded.grants[0].mode == .live)
+        #expect(decoded.grants[1].mode == .unknown("deny"))
+        #expect(decoded.grants[1].effectiveMode == .readonly)
+        #expect(decoded.grants[2].mode == .unknown("future_custom_mode"))
+        #expect(decoded.grants[2].mode.isKnown == false)
+    }
+
+    @Test("T21: TOML parser handles literal strings, basic strings, comments, and sections")
+    func tomlSocketPathParsing() {
+        let basic = """
+        [server]
+        socket_path = "/var/run/bouncer.sock"
+        """
+        #expect(UnixSocketHTTPClient.parseSocketPathFromTOML(basic) == "/var/run/bouncer.sock")
+
+        let literal = """
+        [server]
+        socket_path = '~/my-state/b.sock' # comment
+        """
+        #expect(UnixSocketHTTPClient.parseSocketPathFromTOML(literal) == "~/my-state/b.sock")
+
+        let wrongSection = """
+        [providers.linear]
+        socket_path = "/should/not/match.sock"
+        [server]
+        port = 8090
+        """
+        #expect(UnixSocketHTTPClient.parseSocketPathFromTOML(wrongSection) == nil)
+    }
+
+    @Test("F8: detects custom launchd vs Homebrew LaunchAgent to prevent competing daemons")
+    func serviceManagerDetection() throws {
+        let base = "/private/tmp/bouncer-sm-\(UUID().uuidString.prefix(8))"
+        let agentsDir = "\(base)/Library/LaunchAgents"
+        try FileManager.default.createDirectory(atPath: agentsDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: base) }
+
+        // Neither installed
+        let none = ServiceLauncher.detectServiceManager(homeDirectory: base)
+        #expect(none == .none)
+        #expect(none.supportsHomebrewActions == false)
+
+        // Homebrew LaunchAgent only
+        let brewPlist = "\(agentsDir)/sh.brew.bouncer.plist"
+        try "<plist/>".write(toFile: brewPlist, atomically: true, encoding: .utf8)
+        let brew = ServiceLauncher.detectServiceManager(homeDirectory: base)
+        #expect(brew == .homebrew(plistPath: brewPlist))
+        #expect(brew.supportsHomebrewActions == true)
+
+        // Custom launchd LaunchAgent present (even alongside Homebrew -> refuse Homebrew control)
+        let customPlist = "\(agentsDir)/xyz.databeets.bouncer.plist"
+        try "<plist/>".write(toFile: customPlist, atomically: true, encoding: .utf8)
+        let customWithBrew = ServiceLauncher.detectServiceManager(homeDirectory: base)
+        #expect(customWithBrew == .customLaunchAgent(plistPath: customPlist))
+        #expect(customWithBrew.supportsHomebrewActions == false)
+
+        // Custom launchd LaunchAgent alone
+        try FileManager.default.removeItem(atPath: brewPlist)
+        let customOnly = ServiceLauncher.detectServiceManager(homeDirectory: base)
+        #expect(customOnly == .customLaunchAgent(plistPath: customPlist))
+        #expect(customOnly.supportsHomebrewActions == false)
+    }
+
+    @Test("T21: transitions to .stale after 2 consecutive failed polls")
+    @MainActor
+    func staleStateAfterTwoConsecutiveFailedPolls() async throws {
+        let shouldFail = LockedFlag(false)
+        let server = try MockUnixHTTPServer { _ in
+            if shouldFail.value {
+                return MockUnixHTTPServer.jsonResponse(
+                    status: 503,
+                    reason: "Service Unavailable",
+                    json: #"{"error":"overloaded"}"#
+                )
+            }
+            return MockUnixHTTPServer.jsonResponse(
+                json: #"{"overall_status":"ok","providers":[],"grants":[],"summary":{}}"#
+            )
+        }
+        defer { server.stop() }
+
+        let model = BouncerAppModel(
+            api: BouncerAPI(socketPath: server.socketPath, timeoutSeconds: 2.0),
+            serviceManager: ServiceManagerKind.none
+        )
+        await model.refresh()
+        #expect(model.connectionState == .connected)
+        #expect(model.consecutivePollFailures == 0)
+
+        shouldFail.value = true
+
+        // 1st failed poll: not stale yet
+        await model.refresh(silent: true)
+        #expect(model.consecutivePollFailures == 1)
+        #expect(model.connectionState == .connected)
+
+        // 2nd failed poll: transitions to .stale
+        await model.refresh(silent: true)
+        #expect(model.consecutivePollFailures == 2)
+        #expect(model.isStale == true)
+        #expect(model.connectionState.pillLabel == "Stale")
+
+        // Recovery clears stale state
+        shouldFail.value = false
+        await model.refresh(silent: true)
+        #expect(model.connectionState == .connected)
+        #expect(model.consecutivePollFailures == 0)
+    }
+
+    @Test("T21: polls lightweight /health while closed and /admin/overview when popover opens")
+    @MainActor
+    func lightPollingWhilePopoverClosed() async throws {
+        let server = try MockUnixHTTPServer { req in
+            switch req.path {
+            case "/health":
+                return MockUnixHTTPServer.jsonResponse(
+                    json: #"{"status":"warning","version":"0.1.1","providers":[{"provider":"github","status":"expiring_soon","needs_auth":false}]}"#
+                )
+            case "/admin/overview":
+                return MockUnixHTTPServer.jsonResponse(
+                    json: #"{"overall_status":"ok","providers":[],"grants":[],"summary":{}}"#
+                )
+            default:
+                return MockUnixHTTPServer.jsonResponse(status: 404, reason: "Not Found", json: #"{"error":"not found"}"#)
+            }
+        }
+        defer { server.stop() }
+
+        let model = BouncerAppModel(
+            api: BouncerAPI(socketPath: server.socketPath, timeoutSeconds: 2.0),
+            serviceManager: ServiceManagerKind.none
+        )
+        #expect(model.isPopoverOpen == false)
+
+        await model.poll(silent: true)
+        #expect(server.requests.map(\.path) == ["/health"])
+        #expect(model.isConnected == true)
+        #expect(model.hasAttentionAlert == true)
+        #expect(model.overview == nil)
+
+        model.setPopoverOpen(true)
+        await model.poll(silent: true)
+        #expect(server.requests.map(\.path) == ["/health", "/admin/overview"])
+        #expect(model.overview != nil)
+        #expect(model.hasAttentionAlert == false)
     }
 }
