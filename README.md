@@ -2,6 +2,8 @@
 
 Native macOS SwiftUI menubar app (`Bouncer.app`) for [`bouncer`](https://github.com/databeets/bouncer) — the local MCP auth gateway in the `databeets` ecosystem.
 
+> **Pre-release (`v0.1.1` / `v0.1.0`):** Active security hardening is in progress. Do not rely on this build as an unattended isolation boundary yet; see the [Security Model](https://github.com/databeets/bouncer#security-model) section in `bouncer`.
+
 `Bouncer.app` runs as a lightweight `LSUIElement` menubar agent with **zero third-party Swift dependencies** and speaks HTTP/1.1 directly over `bouncer`'s local Unix domain socket (`~/.local/state/databeets/bouncer.sock`, honoring `BOUNCER_SOCKET` and `XDG_STATE_HOME`) — no cookies, no TCP admin tokens, and no external libraries.
 
 ## Features
