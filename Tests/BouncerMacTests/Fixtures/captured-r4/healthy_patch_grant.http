@@ -1,0 +1,10 @@
+HTTP/1.1 200 OK
+Server: BaseHTTP/0.6 Python/3.13.2
+Date: Sun, 20 Dec 2026 07:36:54 GMT
+Content-Type: application/json
+Content-Length: 565
+Cache-Control: no-store
+X-Content-Type-Options: nosniff
+Connection: close
+
+{"grant_id":"gr_3750c3b304fa1791","name":"ro-with-live-rule","persistent":false,"owner":"local","workflow":"ro-with-live-rule","lane":"readonly","run_id":"ro-with-live-rule","allowed_tools":[],"allowed_providers":["*"],"policy_rules":[{"match":"demo2__create_*","mode":"live"}],"mode":"shadow","effective_mode":"shadow (+live rules)","policy_warnings":[],"created_at":1797752213.130581,"expires_at":1797753113.130581,"expires_in_seconds":899.0,"revoked":false,"last_seen_at":null,"last_seen_client":null,"mcp_url_masked":"http://127.0.0.1:63391/mcp/cap_\u2026Z9C0"}

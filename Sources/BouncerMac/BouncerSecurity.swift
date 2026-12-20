@@ -21,6 +21,11 @@ public func validateLoginURL(_ raw: String) -> URL? {
         if scalar == "\\" {
             return nil
         }
+        // No percent-encoding anywhere: the path must be literally `/login` or `/` and login codes
+        // use only [A-Za-z0-9._~-], so `%6cogin` or `code=%41` are refused rather than decoded.
+        if scalar == "%" {
+            return nil
+        }
     }
 
     // Reject userinfo markers (`@`) in the authority section before parsing.
@@ -127,38 +132,94 @@ private func isSafeLoginCode(_ code: String) -> Bool {
     }
 }
 
-/// Sanitizes and length-caps server-supplied text before rendering in SwiftUI (T11).
+/// Sanitizes and length-caps server-supplied text before rendering in SwiftUI (T11, U15).
 ///
-/// Strips ASCII control characters (`U+0000..U+001F`, `U+007F`), C1 controls (`U+0080..U+009F`),
-/// BiDi overrides/isolates/marks (`U+061C`, `U+200E..U+200F`, `U+202A..U+202E`, `U+2066..U+2069`),
-/// and zero-width characters (`U+200B..U+200D`, `U+FEFF`), then caps to `maxLength`.
-public func sanitizeDisplayText(_ text: String, maxLength: Int = 120) -> String {
+/// Strips ASCII control characters (`U+0000..U+001F`, `U+007F`), C1 controls (`U+0080..U+009F`), every
+/// format character (Unicode category Cf: BiDi marks, overrides and isolates, zero-width characters,
+/// U+00AD, U+2060..U+2064, U+FEFF, U+FFF9..U+FFFB, the tag block U+E0000..U+E007F, ...), line and paragraph
+/// separators (Zl U+2028, Zp U+2029) and invisible fillers that are not Cf (U+034F, U+115F, U+1160,
+/// U+180E, U+3164, U+FFA0). Then caps to `maxLength` characters and also by Unicode scalars: at most
+/// four scalars per character (a letter with 5,000 combining marks keeps three of them) and
+/// `4 * maxLength` in all.
+/// With `preserveLineBreaks`, `\n` (and `\r\n`, folded to `\n`) is kept; all other controls go.
+public func sanitizeDisplayText(_ text: String, maxLength: Int = 120, preserveLineBreaks: Bool = false) -> String {
     guard maxLength > 0 else { return "" }
 
-    var cleaned = String()
-    cleaned.reserveCapacity(min(text.count, maxLength))
-
+    var cleaned = String.UnicodeScalarView()
     for scalar in text.unicodeScalars {
-        let v = scalar.value
-        let isASCIIControl = v <= 0x1F || v == 0x7F
-        let isC1Control = v >= 0x80 && v <= 0x9F
-        let isBidiControl = v == 0x061C
-            || (v >= 0x200E && v <= 0x200F)
-            || (v >= 0x202A && v <= 0x202E)
-            || (v >= 0x2066 && v <= 0x2069)
-        let isZeroWidth = (v >= 0x200B && v <= 0x200D) || v == 0xFEFF
-
-        if isASCIIControl || isC1Control || isBidiControl || isZeroWidth {
+        if preserveLineBreaks && scalar.value == 0x0A {
+            cleaned.append(scalar)
             continue
         }
-        cleaned.unicodeScalars.append(scalar)
+        if isHiddenDisplayScalar(scalar) {
+            continue
+        }
+        cleaned.append(scalar)
     }
 
-    guard cleaned.count > maxLength else {
-        return cleaned
+    let maxScalarsPerCharacter = 4
+    let maxScalars = maxLength * maxScalarsPerCharacter
+    var kept: [[Unicode.Scalar]] = []
+    var scalarCount = 0
+    var truncated = false
+    for character in String(cleaned) {
+        if kept.count == maxLength {
+            truncated = true
+            break
+        }
+        let scalars = Array(character.unicodeScalars.prefix(maxScalarsPerCharacter))
+        if scalarCount + scalars.count > maxScalars {
+            truncated = true
+            break
+        }
+        kept.append(scalars)
+        scalarCount += scalars.count
     }
-    if maxLength == 1 {
-        return String(cleaned.prefix(1))
+
+    // As before: room for one character keeps that character; otherwise the last slot is "…".
+    let addEllipsis = truncated && maxLength > 1
+    if addEllipsis {
+        kept = Array(kept.prefix(maxLength - 1))
     }
-    return String(cleaned.prefix(maxLength - 1)) + "…"
+    var out = String.UnicodeScalarView()
+    for scalars in kept {
+        out.append(contentsOf: scalars)
+    }
+    if addEllipsis {
+        out.append("…")
+    }
+    return String(out)
+}
+
+/// Characters that render as nothing (or reorder or split lines) and so can hide or disguise text.
+func isHiddenDisplayScalar(_ scalar: Unicode.Scalar) -> Bool {
+    let v = scalar.value
+    if v <= 0x1F || v == 0x7F || (v >= 0x80 && v <= 0x9F) {
+        return true  // C0 and C1 controls
+    }
+    switch scalar.properties.generalCategory {
+    case .format, .lineSeparator, .paragraphSeparator:
+        return true  // Cf, Zl, Zp
+    default:
+        break
+    }
+    switch v {
+    case 0x00AD,  // soft hyphen (Cf, listed for clarity)
+         0x034F,  // combining grapheme joiner
+         0x061C,  // Arabic letter mark
+         0x115F, 0x1160,  // Hangul choseong/jungseong fillers
+         0x180E,  // Mongolian vowel separator
+         0x200B...0x200F,  // zero-width characters, LRM, RLM
+         0x202A...0x202E,  // BiDi embeddings and overrides
+         0x2060...0x2064,  // word joiner, invisible operators
+         0x2066...0x2069,  // BiDi isolates
+         0x3164,  // Hangul filler
+         0xFEFF,  // zero-width no-break space
+         0xFFA0,  // halfwidth Hangul filler
+         0xFFF9...0xFFFB,  // interlinear annotation
+         0xE0000...0xE007F:  // tag block
+        return true
+    default:
+        return false
+    }
 }

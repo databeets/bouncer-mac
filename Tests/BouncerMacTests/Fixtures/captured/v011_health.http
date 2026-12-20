@@ -1,0 +1,9 @@
+HTTP/1.1 200 OK
+Server: BaseHTTP/0.6 Python/3.13.2
+Date: Sun, 20 Dec 2026 07:10:47 GMT
+Content-Type: application/json
+Content-Length: 365
+Cache-Control: no-store
+Connection: close
+
+{"status":"needs_auth","version":"0.1.1","providers":[{"provider":"demo","transport":"http","status":"missing","needs_auth":true,"tools_count":0,"save_pending":false,"has_discovery_error":false}],"audit":{"disk_enabled":false,"audit_dir":null,"memory_count":0,"write_errors":0,"last_write_error":null,"retention_days":30,"corrupt_lines":0},"grants_load_error":null}

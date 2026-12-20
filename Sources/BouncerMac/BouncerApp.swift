@@ -37,10 +37,20 @@ enum ConnectionState: Equatable, Sendable {
     }
 }
 
-enum AlertLevel: Equatable, Sendable {
-    case none
-    case attention
-    case critical
+enum AlertLevel: Int, Equatable, Comparable, Sendable {
+    case none = 0
+    case attention = 1
+    case critical = 2
+
+    static func < (lhs: AlertLevel, rhs: AlertLevel) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    static func from(critical: Bool, attention: Bool) -> AlertLevel {
+        if critical { return .critical }
+        if attention { return .attention }
+        return .none
+    }
 }
 
 @MainActor
@@ -66,18 +76,39 @@ final class BouncerAppModel {
     private(set) var isManagingService = false
     private(set) var statusBanner: String?
     private(set) var errorBanner: String?
+    /// Grant waiting for the owner to confirm a switch to Live; no PATCH is sent before that.
+    private(set) var pendingLiveGrantID: String?
+    /// True while the restart confirmation is shown; no restart runs before the owner confirms.
+    private(set) var confirmingRestart = false
+
+    typealias ServiceRunner = @Sendable (ServiceAction, String) async -> ServiceProcessResult
+    private let serviceRunner: ServiceRunner
 
     private var pollTask: Task<Void, Never>?
     private var pollInFlight = false
+
+    /// With the popover closed, every `closedOverviewEvery`-th poll (starting with the first) fetches the
+    /// full `/admin/overview` over the socket; the others fetch the minimal `/health` (U3). The v0.1.2
+    /// `/health` reply names no provider, so the overview is what keeps the needs-sign-in badge working.
+    let closedOverviewEvery: Int
+    private var closedPollCount = 0
+    /// Alert level taken from the most recent overview; kept while the popover is closed.
+    private var overviewAlertLevel: AlertLevel = .none
 
     init(
         api: BouncerAPI = BouncerAPI(),
         homeDirectory: String = NSHomeDirectory(),
         serviceManager: ServiceManagerKind? = nil,
+        closedOverviewEvery: Int = 3,
+        serviceRunner: ServiceRunner? = nil,
         openURLHandler: (@MainActor (URL) -> Bool)? = nil
     ) {
+        self.serviceRunner = serviceRunner ?? { action, home in
+            await ServiceLauncher.runBrewServices(action: action, homeDirectory: home)
+        }
         self.api = api
         self.homeDirectory = homeDirectory
+        self.closedOverviewEvery = max(1, closedOverviewEvery)
         self.serviceManager = serviceManager ?? ServiceLauncher.detectServiceManager(homeDirectory: homeDirectory)
         self.openURLHandler = openURLHandler ?? { NSWorkspace.shared.open($0) }
     }
@@ -121,6 +152,9 @@ final class BouncerAppModel {
         isPopoverOpen = open
         if open {
             serviceManager = ServiceLauncher.detectServiceManager(homeDirectory: homeDirectory)
+        } else {
+            pendingLiveGrantID = nil
+            confirmingRestart = false
         }
     }
 
@@ -142,9 +176,17 @@ final class BouncerAppModel {
         pollTask = nil
     }
 
-    /// Lightweight poll while popover is closed (`GET /health`); full overview while open (`GET /admin/overview`).
+    /// Full overview while the popover is open (`GET /admin/overview`). While it is closed, a lightweight
+    /// `GET /health` most of the time and the full overview on every `closedOverviewEvery`-th poll (U3),
+    /// so the closed menu-bar icon still learns that a provider needs sign-in.
     func poll(silent: Bool = true) async {
         if isPopoverOpen {
+            await refresh(silent: silent)
+            return
+        }
+        let overviewDue = closedPollCount % closedOverviewEvery == 0
+        closedPollCount &+= 1
+        if overviewDue {
             await refresh(silent: silent)
         } else {
             await refreshHealth(silent: silent)
@@ -161,12 +203,16 @@ final class BouncerAppModel {
             health = fetched
             consecutivePollFailures = 0
             connectionState = .connected
-            if fetched.hasCriticalAlert {
-                alertLevel = .critical
-            } else if fetched.hasAttentionAlert {
-                alertLevel = .attention
+            let healthLevel = AlertLevel.from(
+                critical: fetched.hasCriticalAlert,
+                attention: fetched.hasAttentionAlert
+            )
+            if fetched.carriesProviderDetail {
+                // Old (v0.1.1) reply: it lists providers, so it can set the level on its own.
+                alertLevel = healthLevel
             } else {
-                alertLevel = .none
+                // v0.1.2 reply: no provider detail; keep what the last overview said.
+                alertLevel = max(overviewAlertLevel, healthLevel)
             }
             if !silent {
                 errorBanner = nil
@@ -189,18 +235,20 @@ final class BouncerAppModel {
             }
         }
 
+        let startGeneration = grantMutationGeneration
         do {
-            let fetched = try await api.fetchOverview()
+            let fetched = applyingGrantOverrides(
+                to: try await api.fetchOverview(),
+                startGeneration: startGeneration
+            )
             overview = fetched
             consecutivePollFailures = 0
             connectionState = .connected
-            if fetched.hasCriticalAlert {
-                alertLevel = .critical
-            } else if fetched.hasAttentionAlert {
-                alertLevel = .attention
-            } else {
-                alertLevel = .none
-            }
+            overviewAlertLevel = AlertLevel.from(
+                critical: fetched.hasCriticalAlert,
+                attention: fetched.hasAttentionAlert
+            )
+            alertLevel = overviewAlertLevel
             if !silent {
                 errorBanner = nil
             }
@@ -217,6 +265,7 @@ final class BouncerAppModel {
             if socketError.isOffline {
                 overview = nil
                 health = nil
+                overviewAlertLevel = .none
                 alertLevel = .none
                 connectionState = .offline(sanitizedError)
                 return
@@ -224,6 +273,7 @@ final class BouncerAppModel {
             if case .untrustedSocket = socketError {
                 overview = nil
                 health = nil
+                overviewAlertLevel = .none
                 alertLevel = .none
                 connectionState = .offline(sanitizedError)
                 errorBanner = sanitizedError
@@ -240,7 +290,31 @@ final class BouncerAppModel {
         }
     }
 
+    /// Mode change requested from the picker. Switching to Live only asks for confirmation; the change
+    /// is sent by `confirmLive(for:)`. Other modes are sent at once.
     func updateGrantMode(grant: GrantOverview, to newMode: GrantMode) async {
+        if newMode == .live && grant.mode != .live {
+            pendingLiveGrantID = grant.grantId
+            return
+        }
+        if pendingLiveGrantID == grant.grantId {
+            pendingLiveGrantID = nil
+        }
+        await applyGrantMode(grant: grant, to: newMode)
+    }
+
+    /// The owner confirmed Live for the grant that is waiting for it.
+    func confirmLive(for grant: GrantOverview) async {
+        guard pendingLiveGrantID == grant.grantId else { return }
+        pendingLiveGrantID = nil
+        await applyGrantMode(grant: grant, to: .live)
+    }
+
+    func cancelLiveConfirmation() {
+        pendingLiveGrantID = nil
+    }
+
+    private func applyGrantMode(grant: GrantOverview, to newMode: GrantMode) async {
         guard grant.mode != newMode else { return }
         guard newMode.isKnown else { return }
         guard !updatingGrants.contains(grant.grantId) else { return }
@@ -249,53 +323,71 @@ final class BouncerAppModel {
         errorBanner = nil
         statusBanner = nil
 
-        // Optimistic update so the segmented picker feels instant
-        let previousOverview = overview
-        if let current = overview {
-            let updatedGrants = current.grants.map { item -> GrantOverview in
-                guard item.grantId == grant.grantId else { return item }
-                return GrantOverview(
-                    grantId: item.grantId,
-                    name: item.name,
-                    persistent: item.persistent,
-                    owner: item.owner,
-                    workflow: item.workflow,
-                    lane: item.lane,
-                    runId: item.runId,
-                    allowedTools: item.allowedTools,
-                    allowedProviders: item.allowedProviders,
-                    mode: newMode,
-                    effectiveMode: item.effectiveMode,
-                    createdAt: item.createdAt,
-                    expiresAt: item.expiresAt,
-                    expiresInSeconds: item.expiresInSeconds,
-                    revoked: item.revoked,
-                    lastSeenAt: item.lastSeenAt,
-                    lastSeenClient: item.lastSeenClient,
-                    mcpUrlMasked: item.mcpUrlMasked
-                )
-            }
-            overview = OverviewResponse(
-                serverTime: current.serverTime,
-                overallStatus: current.overallStatus,
-                allowDynamicProviders: current.allowDynamicProviders,
-                configPath: current.configPath,
-                tokenStoreBackend: current.tokenStoreBackend,
-                providers: current.providers,
-                grants: updatedGrants,
-                summary: current.summary
-            )
+        // Optimistic update so the segmented picker feels instant. The override keeps an overview poll
+        // that is already in flight (and so may carry the old mode) from undoing it (U15).
+        let previousGrant = overview?.grants.first(where: { $0.grantId == grant.grantId })
+        if let previousGrant {
+            setGrantOverride(previousGrant.withMode(newMode), pending: true)
         }
 
         defer { updatingGrants.remove(grant.grantId) }
 
         do {
-            _ = try await api.updateGrantMode(grantID: grant.grantId, mode: newMode)
+            let updated = try await api.updateGrantMode(grantID: grant.grantId, mode: newMode)
+            // Apply the grant exactly as the server returned it (mode and effective mode).
+            if updated.grantId == grant.grantId {
+                setGrantOverride(updated, pending: false)
+            } else {
+                grantOverrides[grant.grantId] = nil
+            }
             await refresh(silent: true)
         } catch {
-            overview = previousOverview
+            grantOverrides[grant.grantId] = nil
+            if let previousGrant {
+                applyGrantToOverview(previousGrant)
+            }
             errorBanner = sanitizeDisplayText(error.localizedDescription, maxLength: 160)
         }
+    }
+
+    /// Grants changed by this app whose new state an older overview poll must not overwrite (U15).
+    /// `generation` is the mutation counter when the change was made; `pending` while the PATCH runs.
+    private struct GrantOverride {
+        let grant: GrantOverview
+        let generation: Int
+        let pending: Bool
+    }
+
+    private var grantOverrides: [String: GrantOverride] = [:]
+    private var grantMutationGeneration = 0
+
+    private func setGrantOverride(_ grant: GrantOverview, pending: Bool) {
+        grantMutationGeneration &+= 1
+        grantOverrides[grant.grantId] = GrantOverride(
+            grant: grant,
+            generation: grantMutationGeneration,
+            pending: pending
+        )
+        applyGrantToOverview(grant)
+    }
+
+    private func applyGrantToOverview(_ grant: GrantOverview) {
+        guard let current = overview else { return }
+        overview = current.replacingGrant(grant)
+    }
+
+    /// Applies grant changes newer than the poll that produced `fetched` (one that started at
+    /// `startGeneration`), and forgets changes the poll already reflects.
+    private func applyingGrantOverrides(to fetched: OverviewResponse, startGeneration: Int) -> OverviewResponse {
+        var result = fetched
+        for (id, entry) in grantOverrides {
+            if entry.pending || entry.generation > startGeneration {
+                result = result.replacingGrant(entry.grant)
+            } else {
+                grantOverrides[id] = nil
+            }
+        }
+        return result
     }
 
     func refreshProvider(_ provider: ProviderOverview) async {
@@ -335,7 +427,37 @@ final class BouncerAppModel {
         }
     }
 
+    /// The footer's service button: asks to confirm a restart while bouncer is reachable (or stale),
+    /// starts it directly when it is offline.
+    func requestServiceAction() async {
+        if isConnected || isStale {
+            await manageBrewService(.restart)
+        } else {
+            await manageBrewService(.start)
+        }
+    }
+
+    /// Start runs at once; restart only shows the confirmation (see `confirmRestart()`).
     func manageBrewService(_ action: ServiceAction) async {
+        if action == .restart {
+            serviceManager = ServiceLauncher.detectServiceManager(homeDirectory: homeDirectory)
+            confirmingRestart = serviceManager.supportsHomebrewActions
+            return
+        }
+        await runBrewService(action)
+    }
+
+    func confirmRestart() async {
+        guard confirmingRestart else { return }
+        confirmingRestart = false
+        await runBrewService(.restart)
+    }
+
+    func cancelRestart() {
+        confirmingRestart = false
+    }
+
+    private func runBrewService(_ action: ServiceAction) async {
         guard !isManagingService else { return }
         serviceManager = ServiceLauncher.detectServiceManager(homeDirectory: homeDirectory)
         guard serviceManager.supportsHomebrewActions else {
@@ -351,7 +473,7 @@ final class BouncerAppModel {
         statusBanner = action == .start ? "Starting bouncer service…" : "Restarting bouncer service…"
         defer { isManagingService = false }
 
-        let result = await ServiceLauncher.runBrewServices(action: action, homeDirectory: homeDirectory)
+        let result = await serviceRunner(action, homeDirectory)
         if result.exitCode == 0 {
             // Give bouncer a moment to bind bouncer.sock before polling
             try? await Task.sleep(for: .milliseconds(700))
@@ -373,9 +495,44 @@ final class BouncerAppModel {
     }
 }
 
+/// Refuses a second running copy (G6). `LSMultipleInstancesProhibited` in Info.plist stops a second
+/// launch through Launch Services; this also covers a copy whose binary was started directly.
+enum SingleInstanceGuard {
+    struct Instance: Equatable, Sendable {
+        let pid: pid_t
+        let launchDate: Date?
+    }
+
+    /// True when another copy was started earlier (or at the same moment with a lower pid, or at an
+    /// unknown time), so this copy should quit. Exactly one of two racing copies stays.
+    static func shouldQuit(own: Instance, others: [Instance]) -> Bool {
+        others.contains { other in
+            guard other.pid != own.pid else { return false }
+            guard let theirs = other.launchDate, let mine = own.launchDate else {
+                return other.launchDate == nil ? true : other.pid < own.pid
+            }
+            return theirs < mine || (theirs == mine && other.pid < own.pid)
+        }
+    }
+
+    @MainActor
+    static func anotherCopyIsRunning() -> Bool {
+        guard let bundleID = Bundle.main.bundleIdentifier else { return false }
+        let me = NSRunningApplication.current
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .filter { $0.processIdentifier != me.processIdentifier }
+            .map { Instance(pid: $0.processIdentifier, launchDate: $0.launchDate) }
+        return shouldQuit(own: Instance(pid: me.processIdentifier, launchDate: me.launchDate), others: others)
+    }
+}
+
 final class BouncerAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        if MainActor.assumeIsolated({ SingleInstanceGuard.anotherCopyIsRunning() }) {
+            NSApp.terminate(nil)
+            return
+        }
         Task { @MainActor in
             BouncerAppModel.shared.startMonitoring()
         }

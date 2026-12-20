@@ -41,6 +41,33 @@ public enum GrantMode: Equatable, Hashable, Sendable, Identifiable {
         case .unknown(let value): return sanitizeDisplayText(value, maxLength: 18)
         }
     }
+
+    /// True when calls under this (effective) mode can run live: `live` itself, or any server text
+    /// that adds live rules, such as `readonly (+live rules)` or `shadow (+live rules)` (U15).
+    /// Errs towards true for anything that mentions live rules.
+    public var isLiveCapable: Bool {
+        let lower = rawValue.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        return lower == "live" || lower.hasPrefix("live ") || lower.contains("+live")
+    }
+
+    /// Short, untruncated label for an effective-mode badge: `Live`, `read-only + live rules`,
+    /// `shadow + live rules`; other unknown values are cleaned and capped.
+    public var effectiveLabel: String {
+        switch self {
+        case .readonly, .shadow, .live:
+            return shortLabel
+        case .unknown(let value):
+            guard isLiveCapable else { return sanitizeDisplayText(value, maxLength: 18) }
+            let base = value.split(separator: "(", maxSplits: 1).first
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
+            switch base {
+            case "readonly", "read-only", "read_only": return "read-only + live rules"
+            case "shadow": return "shadow + live rules"
+            case "live", "": return "live rules"
+            default: return sanitizeDisplayText(base, maxLength: 12) + " + live rules"
+            }
+        }
+    }
 }
 
 extension GrantMode: Codable {
@@ -323,6 +350,49 @@ public struct GrantOverview: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+extension GrantOverview {
+    /// A copy with a different mode (used for the optimistic update before the server answers).
+    func withMode(_ newMode: GrantMode) -> GrantOverview {
+        GrantOverview(
+            grantId: grantId,
+            name: name,
+            persistent: persistent,
+            owner: owner,
+            workflow: workflow,
+            lane: lane,
+            runId: runId,
+            allowedTools: allowedTools,
+            allowedProviders: allowedProviders,
+            mode: newMode,
+            effectiveMode: effectiveMode,
+            createdAt: createdAt,
+            expiresAt: expiresAt,
+            expiresInSeconds: expiresInSeconds,
+            revoked: revoked,
+            lastSeenAt: lastSeenAt,
+            lastSeenClient: lastSeenClient,
+            mcpUrlMasked: mcpUrlMasked
+        )
+    }
+}
+
+extension OverviewResponse {
+    /// A copy with the grant of the same id replaced (no-op if the grant is not listed).
+    func replacingGrant(_ grant: GrantOverview) -> OverviewResponse {
+        guard grants.contains(where: { $0.grantId == grant.grantId }) else { return self }
+        return OverviewResponse(
+            serverTime: serverTime,
+            overallStatus: overallStatus,
+            allowDynamicProviders: allowDynamicProviders,
+            configPath: configPath,
+            tokenStoreBackend: tokenStoreBackend,
+            providers: providers,
+            grants: grants.map { $0.grantId == grant.grantId ? grant : $0 },
+            summary: summary
+        )
+    }
+}
+
 public struct AuditSummary: Codable, Sendable, Equatable {
     public let allowed: Int
     public let shadowed: Int
@@ -415,32 +485,79 @@ public struct HealthProviderSummary: Codable, Sendable, Equatable {
     }
 }
 
+/// `GET /health` reply. Two shapes are accepted (U3):
+/// - v0.1.2 and later (minimal, T25): `{"ok":true,"version":"0.1.2","providers":1,"audit_ok":true}`.
+///   It names no provider, so it cannot say which provider needs sign-in; the app takes that from
+///   a periodic `/admin/overview` poll instead (see `BouncerAppModel.poll`).
+/// - v0.1.1 and earlier: `{"status":"warning","version":"0.1.1","providers":[{...}]}`.
+/// Unknown keys are ignored.
 public struct HealthResponse: Codable, Sendable, Equatable {
+    public let ok: Bool?
     public let status: String
     public let version: String?
+    /// Number of configured providers (new shape), or the length of the list (old shape).
+    public let providerCount: Int?
+    public let auditOk: Bool?
+    /// Per-provider detail; only the old reply shape carries it.
     public let providers: [HealthProviderSummary]
+    /// True when the reply carried a per-provider list (old server), so it can set the alert level alone.
+    public let carriesProviderDetail: Bool
 
     enum CodingKeys: String, CodingKey {
+        case ok
         case status
         case version
         case providers
+        case auditOk = "audit_ok"
     }
 
     public init(
+        ok: Bool? = nil,
         status: String = "ok",
         version: String? = nil,
-        providers: [HealthProviderSummary] = []
+        providerCount: Int? = nil,
+        auditOk: Bool? = nil,
+        providers: [HealthProviderSummary] = [],
+        carriesProviderDetail: Bool = false
     ) {
+        self.ok = ok
         self.status = status
         self.version = version
+        self.providerCount = providerCount ?? (carriesProviderDetail ? providers.count : nil)
+        self.auditOk = auditOk
         self.providers = providers
+        self.carriesProviderDetail = carriesProviderDetail
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "ok"
-        version = try c.decodeIfPresent(String.self, forKey: .version)
-        providers = try c.decodeIfPresent([HealthProviderSummary].self, forKey: .providers) ?? []
+        ok = try? c.decodeIfPresent(Bool.self, forKey: .ok)
+        version = try? c.decodeIfPresent(String.self, forKey: .version)
+        auditOk = try? c.decodeIfPresent(Bool.self, forKey: .auditOk)
+        if let list = try? c.decodeIfPresent([HealthProviderSummary].self, forKey: .providers) {
+            providers = list
+            providerCount = list.count
+            carriesProviderDetail = true
+        } else {
+            providers = []
+            carriesProviderDetail = false
+            if let count = try? c.decodeIfPresent(Int.self, forKey: .providers) {
+                providerCount = count
+            } else if let number = try? c.decodeIfPresent(Double.self, forKey: .providers),
+                      number.isFinite, number >= 0, number <= Double(Int32.max)
+            {
+                providerCount = Int(number)
+            } else {
+                providerCount = nil
+            }
+        }
+        if let explicit = try? c.decodeIfPresent(String.self, forKey: .status) {
+            status = explicit
+        } else if ok == false || auditOk == false {
+            status = "warning"
+        } else {
+            status = "ok"
+        }
     }
 
     public var hasCriticalAlert: Bool {
@@ -448,7 +565,8 @@ public struct HealthResponse: Codable, Sendable, Equatable {
     }
 
     public var hasAttentionAlert: Bool {
-        hasCriticalAlert || status == "warning" || providers.contains(where: \.requiresAttention)
+        hasCriticalAlert || status == "warning" || ok == false || auditOk == false
+            || providers.contains(where: \.requiresAttention)
     }
 }
 
@@ -622,6 +740,36 @@ public enum BouncerFormatting {
         return "\(totalDays)d"
     }
 
+    /// Shortens absolute file paths in a server message to their last component
+    /// (`/long/scratch/dir/grants.json` -> `grants.json`), so the part of an error that says what to do
+    /// still fits the 160-character banner. The full text stays in the server's own log.
+    public static func shorteningPaths(_ message: String) -> String {
+        var out = ""
+        out.reserveCapacity(message.count)
+        var token = ""
+        func flush() {
+            if token.hasPrefix("/"), token.dropFirst().contains("/") {
+                let trimmed = token.trimmingCharacters(in: CharacterSet(charactersIn: ".,;:)'\""))
+                let suffix = token.dropFirst(trimmed.count)
+                let last = trimmed.split(separator: "/").last.map(String.init) ?? trimmed
+                out += last + suffix
+            } else {
+                out += token
+            }
+            token = ""
+        }
+        for ch in message {
+            if ch == " " || ch == "'" || ch == "\"" || ch == "(" {
+                flush()
+                out.append(ch)
+            } else {
+                token.append(ch)
+            }
+        }
+        flush()
+        return out
+    }
+
     public static func pathSegmentEncoded(_ value: String) -> String {
         var allowed = CharacterSet.urlPathAllowed
         allowed.remove(charactersIn: "/?#")
@@ -698,7 +846,10 @@ public struct BouncerAPI: Sendable {
             if let errorBody = try? JSONDecoder().decode(APIErrorBody.self, from: response.body),
                let msg = errorBody.error, !msg.isEmpty
             {
-                throw BouncerAPIError.httpError(statusCode: response.statusCode, message: msg)
+                throw BouncerAPIError.httpError(
+                    statusCode: response.statusCode,
+                    message: BouncerFormatting.shorteningPaths(msg)
+                )
             }
             let fallback = String(data: response.body, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)

@@ -146,6 +146,9 @@ private final class MockUnixHTTPServer: @unchecked Sendable {
                 if errno == EINTR { continue }
                 break
             }
+            // The client may hang up early (for example on an oversized reply); never die of SIGPIPE.
+            var noSigPipe: Int32 = 1
+            _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
             if let rawHandler {
                 queue.async {
@@ -259,22 +262,36 @@ private final class LockedFlag: @unchecked Sendable {
 
 @Suite("BouncerMac Unix Socket & API Tests")
 struct BouncerMacTests {
-    @Test("Default socket path honors BOUNCER_SOCKET, bouncer.toml, XDG_STATE_HOME, and fallback")
+    @Test("G6: default socket path comes only from the default bouncer.toml, never from the environment")
     func socketPathResolution() throws {
         let tmpHome = "/private/tmp/bouncer-home-\(UUID().uuidString.prefix(8))"
         let configDir = "\(tmpHome)/.config/databeets"
         try FileManager.default.createDirectory(atPath: configDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(atPath: tmpHome) }
 
-        // No bouncer.toml yet -> falls back to XDG_STATE_HOME or ~/.local/state
-        let fallback = UnixSocketHTTPClient.defaultSocketPath(environment: [:], homeDirectory: tmpHome)
-        #expect(fallback == "\(tmpHome)/.local/state/databeets/bouncer.sock")
+        // Hostile overrides in the process environment, as `open -n --env ...` would set them (G6).
+        let decoyConfigDir = "\(tmpHome)/decoy/databeets"
+        try FileManager.default.createDirectory(atPath: decoyConfigDir, withIntermediateDirectories: true)
+        try "[server]\nsocket_path = \"/private/tmp/agent-decoy.sock\"\n"
+            .write(toFile: "\(decoyConfigDir)/bouncer.toml", atomically: true, encoding: .utf8)
+        let overrides = [
+            "BOUNCER_SOCKET": "/private/tmp/agent-socket.sock",
+            "BOUNCER_CONFIG": "\(decoyConfigDir)/bouncer.toml",
+            "XDG_CONFIG_HOME": "\(tmpHome)/decoy",
+            "XDG_STATE_HOME": "\(tmpHome)/decoy-state",
+        ]
+        let saved = overrides.keys.map { ($0, ProcessInfo.processInfo.environment[$0]) }
+        for (k, v) in overrides { setenv(k, v, 1) }
+        defer {
+            for (k, v) in saved {
+                if let v { setenv(k, v, 1) } else { unsetenv(k) }
+            }
+        }
 
-        let xdg = UnixSocketHTTPClient.defaultSocketPath(
-            environment: ["XDG_STATE_HOME": "~/custom-state"],
-            homeDirectory: tmpHome
-        )
-        #expect(xdg == "\(tmpHome)/custom-state/databeets/bouncer.sock")
+        // No bouncer.toml yet -> the default socket under ~/.local/state
+        let fallback = UnixSocketHTTPClient.defaultSocketPath(homeDirectory: tmpHome)
+        #expect(fallback == "\(tmpHome)/.local/state/databeets/bouncer.sock")
+        #expect(UnixSocketHTTPClient.defaultConfigPath(homeDirectory: tmpHome) == "\(configDir)/bouncer.toml")
 
         // Write bouncer.toml with [server] socket_path + decoy in another section + comment
         let toml = """
@@ -288,21 +305,11 @@ struct BouncerMacTests {
         """
         try toml.write(toFile: "\(configDir)/bouncer.toml", atomically: true, encoding: .utf8)
 
-        let fromToml = UnixSocketHTTPClient.defaultSocketPath(
-            environment: ["XDG_STATE_HOME": "/ignored-when-toml-set"],
-            homeDirectory: tmpHome
-        )
+        let fromToml = UnixSocketHTTPClient.defaultSocketPath(homeDirectory: tmpHome)
         #expect(fromToml == "\(tmpHome)/toml-state/custom.sock")
 
-        // BOUNCER_SOCKET overrides bouncer.toml and XDG_STATE_HOME
-        let override = UnixSocketHTTPClient.defaultSocketPath(
-            environment: [
-                "XDG_STATE_HOME": "/ignored",
-                "BOUNCER_SOCKET": "~/run/custom-bouncer.sock",
-            ],
-            homeDirectory: tmpHome
-        )
-        #expect(override == "\(tmpHome)/run/custom-bouncer.sock")
+        // An explicit socket path (as tests inject it) is still honoured.
+        #expect(UnixSocketHTTPClient(socketPath: "/private/tmp/x/b.sock").socketPath == "/private/tmp/x/b.sock")
     }
 
     @Test("Missing Unix socket surfaces offline socketNotFound error")
@@ -568,6 +575,9 @@ struct BouncerMacTests {
             "http://127.0.0.1:8090/login?code=abc\n",
             "http://127.0.0.1:8090/login?code=abc\u{00}",
             "http://127.0.0.1:8090\\@evil.com/login?code=1",
+            "http://localhost:8090/%6cogin?code=x",
+            "http://127.0.0.1:8090/login?code=%41",
+            "http://127.0.0.1:8090/#code=%41",
         ]
         for raw in invalid {
             #expect(validateLoginURL(raw) == nil, "Expected invalid login URL to be rejected: \(raw)")
@@ -926,41 +936,42 @@ struct BouncerMacTests {
         #expect(model.consecutivePollFailures == 0)
     }
 
-    @Test("T21: polls lightweight /health while closed and /admin/overview when popover opens")
+    @Test("T21/U3: polls lightweight /health while closed (overview every 3rd poll) and /admin/overview when open")
     @MainActor
     func lightPollingWhilePopoverClosed() async throws {
-        let server = try MockUnixHTTPServer { req in
+        // Captured real replies from server a7b16f7 (U3), not hand-written bodies.
+        let server = try ReplayUnixServer { req in
             switch req.path {
             case "/health":
-                return MockUnixHTTPServer.jsonResponse(
-                    json: #"{"status":"warning","version":"0.1.1","providers":[{"provider":"github","status":"expiring_soon","needs_auth":false}]}"#
-                )
+                return (try? CapturedReply.raw("needsauth_health")) ?? Data()
             case "/admin/overview":
-                return MockUnixHTTPServer.jsonResponse(
-                    json: #"{"overall_status":"ok","providers":[],"grants":[],"summary":{}}"#
-                )
+                return (try? CapturedReply.raw("needsauth_overview")) ?? Data()
             default:
-                return MockUnixHTTPServer.jsonResponse(status: 404, reason: "Not Found", json: #"{"error":"not found"}"#)
+                return ReplayUnixServer.json(#"{"error":"not found"}"#, status: "404 Not Found")
             }
         }
         defer { server.stop() }
 
         let model = BouncerAppModel(
             api: BouncerAPI(socketPath: server.socketPath, timeoutSeconds: 2.0),
-            serviceManager: ServiceManagerKind.none
+            homeDirectory: "/private/tmp/bouncer-nonexistent-home",
+            serviceManager: ServiceManagerKind.none,
+            closedOverviewEvery: 3
         )
         #expect(model.isPopoverOpen == false)
 
         await model.poll(silent: true)
-        #expect(server.requests.map(\.path) == ["/health"])
+        await model.poll(silent: true)
+        await model.poll(silent: true)
+        #expect(server.paths == ["/admin/overview", "/health", "/health"])
         #expect(model.isConnected == true)
-        #expect(model.hasAttentionAlert == true)
-        #expect(model.overview == nil)
+        #expect(model.hasCriticalAlert == true)
 
         model.setPopoverOpen(true)
         await model.poll(silent: true)
-        #expect(server.requests.map(\.path) == ["/health", "/admin/overview"])
+        await model.poll(silent: true)
+        #expect(server.paths == ["/admin/overview", "/health", "/health", "/admin/overview", "/admin/overview"])
         #expect(model.overview != nil)
-        #expect(model.hasAttentionAlert == false)
+        #expect(model.hasCriticalAlert == true)
     }
 }

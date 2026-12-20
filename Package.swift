@@ -13,7 +13,8 @@ let package = Package(
         ),
         .testTarget(
             name: "BouncerMacTests",
-            dependencies: ["BouncerMac"]
+            dependencies: ["BouncerMac"],
+            resources: [.copy("Fixtures")]
         ),
     ],
     swiftLanguageModes: [.v6]

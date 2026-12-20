@@ -1,0 +1,9 @@
+HTTP/1.1 200 OK
+Server: BaseHTTP/0.6 Python/3.13.2
+Date: Sun, 20 Dec 2026 07:09:12 GMT
+Content-Type: application/json
+Content-Length: 170
+Cache-Control: no-store
+Connection: close
+
+{"code":"FAKEcodeFAKEcodeFAKEcodeFAKEcodeFAKEcodeFAK","login_url":"http://127.0.0.1:54255/login?code=FAKEcodeFAKEcodeFAKEcodeFAKEcodeFAKEcodeFAK","expires_in_seconds":60}

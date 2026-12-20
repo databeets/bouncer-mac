@@ -6,20 +6,7 @@ struct PopoverView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var copiedHint = false
-    @State private var pendingLiveGrantID: String?
-    @State private var confirmingRestart = false
 
-    private var startHintCommand: String {
-        switch model.serviceManager {
-        case .homebrew:
-            return "brew services start databeets/tap/bouncer"
-        case .customLaunchAgent(let path):
-            let label = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
-            return "launchctl kickstart -k gui/$(id -u)/\(label)"
-        case .none:
-            return "bouncer serve"
-        }
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -54,7 +41,7 @@ struct PopoverView: View {
                 offlineBody
             }
 
-            if confirmingRestart && model.supportsHomebrewServiceControl {
+            if model.confirmingRestart && model.supportsHomebrewServiceControl {
                 restartConfirmationBar
             }
 
@@ -71,8 +58,6 @@ struct PopoverView: View {
         }
         .onDisappear {
             model.setPopoverOpen(false)
-            pendingLiveGrantID = nil
-            confirmingRestart = false
         }
     }
 
@@ -222,33 +207,35 @@ struct PopoverView: View {
     }
 
     private func grantRow(_ grant: GrantOverview) -> some View {
-        let safeDisplayName = sanitizeDisplayText(grant.displayName, maxLength: 60)
-        let isPendingLive = pendingLiveGrantID == grant.grantId
+        let text = GrantRowText(grant: grant)
+        let isPendingLive = model.pendingLiveGrantID == grant.grantId
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 4) {
-                        Text(safeDisplayName)
+                        Text(text.title)
                             .font(.caption.weight(.medium))
                             .lineLimit(1)
                             .truncationMode(.middle)
 
-                        if let eff = grant.effectiveMode, eff != grant.mode {
-                            Text("eff: \(eff.shortLabel)")
+                        if let badge = EffectiveModeBadge(grant: grant) {
+                            Text(badge.label)
                                 .font(.system(size: 9, weight: .semibold))
+                                .lineLimit(1)
+                                .fixedSize()
                                 .padding(.horizontal, 4)
                                 .padding(.vertical, 1)
                                 .background(
-                                    (eff == .live ? Color.red : Color.orange).opacity(0.16),
+                                    (badge.isLiveCapable ? Color.red : Color.orange).opacity(0.16),
                                     in: Capsule()
                                 )
-                                .foregroundStyle(eff == .live ? .red : .orange)
-                                .help("Effective mode overridden by policy rules: \(eff.shortLabel)")
+                                .foregroundStyle(badge.isLiveCapable ? .red : .orange)
+                                .help(badge.tooltip)
                         }
                     }
 
-                    if let subtitle = grantSubtitle(grant) {
+                    if let subtitle = text.subtitle {
                         Text(subtitle)
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
@@ -264,14 +251,8 @@ struct PopoverView: View {
                         selection: Binding(
                             get: { grant.mode },
                             set: { newMode in
-                                if newMode == .live && grant.mode != .live {
-                                    pendingLiveGrantID = grant.grantId
-                                } else {
-                                    if pendingLiveGrantID == grant.grantId {
-                                        pendingLiveGrantID = nil
-                                    }
-                                    Task { await model.updateGrantMode(grant: grant, to: newMode) }
-                                }
+                                // The model holds a switch to Live until it is confirmed below.
+                                Task { await model.updateGrantMode(grant: grant, to: newMode) }
                             }
                         )
                     ) {
@@ -285,13 +266,13 @@ struct PopoverView: View {
                     .frame(width: 146)
                     .disabled(model.updatingGrants.contains(grant.grantId) || model.isStale)
                 } else {
-                    Text(grant.mode.shortLabel)
+                    Text(text.unknownModeLabel)
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(.quaternary.opacity(0.7), in: Capsule())
-                        .help("Unrecognized grant mode: \(grant.mode.shortLabel)")
+                        .help(text.unknownModeHelp)
                 }
             }
 
@@ -305,15 +286,14 @@ struct PopoverView: View {
                         .foregroundStyle(.primary)
                     Spacer()
                     Button("Cancel") {
-                        pendingLiveGrantID = nil
+                        model.cancelLiveConfirmation()
                     }
                     .buttonStyle(.borderless)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
 
                     Button("Confirm Live") {
-                        pendingLiveGrantID = nil
-                        Task { await model.updateGrantMode(grant: grant, to: .live) }
+                        Task { await model.confirmLive(for: grant) }
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
@@ -327,24 +307,6 @@ struct PopoverView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
         .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-    }
-
-    private func grantSubtitle(_ grant: GrantOverview) -> String? {
-        var parts: [String] = []
-        if let client = grant.lastSeenClient, !client.isEmpty {
-            parts.append(sanitizeDisplayText(client, maxLength: 48))
-        } else if let lane = grant.lane, !lane.isEmpty {
-            parts.append(sanitizeDisplayText(lane, maxLength: 48))
-        } else if !grant.allowedProviders.isEmpty {
-            let joined = grant.allowedProviders.map { sanitizeDisplayText($0, maxLength: 24) }.joined(separator: ", ")
-            parts.append(sanitizeDisplayText(joined, maxLength: 48))
-        }
-        if let countdown = BouncerFormatting.expiryCountdown(seconds: grant.expiresInSeconds) {
-            parts.append(countdown == "expired" ? "expired" : "exp \(countdown)")
-        } else if grant.persistent {
-            parts.append("persistent")
-        }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private var providersSection: some View {
@@ -379,38 +341,36 @@ struct PopoverView: View {
     }
 
     private func providerRow(_ provider: ProviderOverview) -> some View {
-        let safeProviderName = sanitizeDisplayText(provider.provider, maxLength: 60)
+        let text = ProviderRowText(provider: provider)
 
         return HStack(spacing: 8) {
             Circle()
                 .fill(providerDotColor(provider))
                 .frame(width: 7, height: 7)
 
-            Text(safeProviderName)
+            Text(text.name)
                 .font(.caption.weight(.medium))
                 .lineLimit(1)
                 .truncationMode(.tail)
 
             if provider.savePending {
-                let saveHelp = provider.saveError.map { sanitizeDisplayText($0, maxLength: 120) }
-                    ?? "Token save pending"
                 Image(systemName: "externaldrive.badge.exclamationmark")
                     .font(.system(size: 10))
                     .foregroundStyle(.orange)
-                    .help(saveHelp)
+                    .help(text.saveHelp)
             }
 
-            if let discErr = provider.discoveryError, !discErr.isEmpty {
+            if let discoveryHelp = text.discoveryHelp {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 10))
                     .foregroundStyle(.orange)
-                    .help("Discovery error: \(sanitizeDisplayText(discErr, maxLength: 120))")
+                    .help(discoveryHelp)
             }
 
             Spacer(minLength: 4)
 
-            if let meta = providerExpiryLabel(provider) {
-                Text(sanitizeDisplayText(meta, maxLength: 32))
+            if let meta = text.expiryLabel {
+                Text(meta)
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(provider.requiresAttention ? providerDotColor(provider) : .secondary)
             }
@@ -436,13 +396,13 @@ struct PopoverView: View {
                 }
                 .buttonStyle(.borderless)
                 .disabled(model.refreshingProviders.contains(provider.id) || model.isStale)
-                .help("Refresh OAuth token for \(safeProviderName)")
+                .help(text.refreshHelp)
             }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
         .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-        .help(providerTooltip(provider))
+        .help(text.tooltip)
     }
 
     private func providerDotColor(_ provider: ProviderOverview) -> Color {
@@ -456,39 +416,6 @@ struct PopoverView: View {
             return .green
         }
         return .secondary
-    }
-
-    private func providerExpiryLabel(_ provider: ProviderOverview) -> String? {
-        if provider.needsAuth || provider.status == "missing" || provider.status == "revoked" {
-            return "needs auth"
-        }
-        if let countdown = BouncerFormatting.expiryCountdown(seconds: provider.expiresInSeconds) {
-            return countdown
-        }
-        if provider.status == "static" {
-            return "static"
-        }
-        return sanitizeDisplayText(provider.status, maxLength: 24)
-    }
-
-    private func providerTooltip(_ provider: ProviderOverview) -> String {
-        let safeName = sanitizeDisplayText(provider.provider, maxLength: 60)
-        let safeStatus = sanitizeDisplayText(provider.status, maxLength: 32)
-        var lines = ["\(safeName) — \(safeStatus)"]
-        if provider.tools.total > 0 {
-            lines.append("Tools: \(provider.tools.total) (\(provider.tools.readOnly) read-only, \(provider.tools.write) write)")
-        }
-        if provider.savePending {
-            let safeSaveErr = provider.saveError.map { sanitizeDisplayText($0, maxLength: 120) } ?? "retry queued"
-            lines.append("Save pending: \(safeSaveErr)")
-        }
-        if let discErr = provider.discoveryError, !discErr.isEmpty {
-            lines.append("Discovery: \(sanitizeDisplayText(discErr, maxLength: 120))")
-        }
-        if let reason = provider.reason, !reason.isEmpty {
-            lines.append(sanitizeDisplayText(reason, maxLength: 120))
-        }
-        return lines.joined(separator: "\n")
     }
 
     private var offlineBody: some View {
@@ -535,6 +462,7 @@ struct PopoverView: View {
                     .foregroundStyle(.secondary)
             }
 
+            if let startHintCommand = model.serviceManager.startHintCommand {
             HStack(spacing: 6) {
                 Text(startHintCommand)
                     .font(.system(size: 10, design: .monospaced))
@@ -562,6 +490,7 @@ struct PopoverView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
             .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
         }
         .padding(.vertical, 4)
     }
@@ -575,15 +504,14 @@ struct PopoverView: View {
                 .font(.caption2.weight(.medium))
             Spacer()
             Button("Cancel") {
-                confirmingRestart = false
+                model.cancelRestart()
             }
             .buttonStyle(.borderless)
             .font(.caption2)
             .foregroundStyle(.secondary)
 
             Button("Confirm Restart") {
-                confirmingRestart = false
-                Task { await model.manageBrewService(.restart) }
+                Task { await model.confirmRestart() }
             }
             .buttonStyle(.borderedProminent)
             .tint(.orange)
@@ -625,11 +553,7 @@ struct PopoverView: View {
 
             if model.supportsHomebrewServiceControl {
                 Button {
-                    if model.isConnected || model.isStale {
-                        confirmingRestart = true
-                    } else {
-                        Task { await model.manageBrewService(.start) }
-                    }
+                    Task { await model.requestServiceAction() }
                 } label: {
                     Text((model.isConnected || model.isStale) ? "Restart Service" : "Start Service")
                         .font(.caption)

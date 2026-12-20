@@ -62,9 +62,35 @@ public enum UnixSocketHTTPError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
+/// The user-id lookups behind the socket trust checks (T11). `system` uses `geteuid()` and
+/// `getpeereid()`; tests inject other values to simulate a socket or peer owned by another user.
+public struct SocketIdentity: Sendable {
+    public let currentUID: @Sendable () -> uid_t
+    /// The connected peer's uid, or `nil` (with `errno` set) when it cannot be determined.
+    public let peerUID: @Sendable (Int32) -> uid_t?
+
+    public init(
+        currentUID: @escaping @Sendable () -> uid_t,
+        peerUID: @escaping @Sendable (Int32) -> uid_t?
+    ) {
+        self.currentUID = currentUID
+        self.peerUID = peerUID
+    }
+
+    public static let system = SocketIdentity(
+        currentUID: { Darwin.geteuid() },
+        peerUID: { fd in
+            var uid: uid_t = 0
+            var gid: gid_t = 0
+            return Darwin.getpeereid(fd, &uid, &gid) == 0 ? uid : nil
+        }
+    )
+}
+
 public struct UnixSocketHTTPClient: Sendable {
     public let socketPath: String
     public let timeoutSeconds: TimeInterval
+    public let identity: SocketIdentity
 
     private static let ioQueue = DispatchQueue(
         label: "xyz.databeets.bouncer.unix-http",
@@ -78,67 +104,39 @@ public struct UnixSocketHTTPClient: Sendable {
 
     public init(
         socketPath: String = UnixSocketHTTPClient.defaultSocketPath(),
-        timeoutSeconds: TimeInterval = 8.0
+        timeoutSeconds: TimeInterval = 8.0,
+        identity: SocketIdentity = .system
     ) {
         self.socketPath = Self.expandTilde(socketPath)
         self.timeoutSeconds = max(0.1, timeoutSeconds)
+        self.identity = identity
     }
 
-    public static func defaultConfigPath(
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        homeDirectory: String = NSHomeDirectory()
-    ) -> String {
-        if let override = environment["BOUNCER_CONFIG"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !override.isEmpty
-        {
-            return expandTilde(override, homeDirectory: homeDirectory)
-        }
-        if let xdgConfig = environment["XDG_CONFIG_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !xdgConfig.isEmpty
-        {
-            let expanded = expandTilde(xdgConfig, homeDirectory: homeDirectory)
-            return URL(fileURLWithPath: expanded, isDirectory: true)
-                .appendingPathComponent("databeets", isDirectory: true)
-                .appendingPathComponent("bouncer.toml", isDirectory: false)
-                .path
-        }
-        return URL(fileURLWithPath: homeDirectory, isDirectory: true)
+    /// The default `bouncer.toml` location, `~/.config/databeets/bouncer.toml`.
+    ///
+    /// The app deliberately ignores `BOUNCER_CONFIG`, `BOUNCER_SOCKET` and the `XDG_*` variables in its
+    /// own environment (G6, U15): a copy started with a crafted environment (`open -n --env ...`) must not
+    /// be able to point the app at another socket, show invented grants or send the browser elsewhere.
+    public static func defaultConfigPath(homeDirectory: String = NSHomeDirectory()) -> String {
+        URL(fileURLWithPath: homeDirectory, isDirectory: true)
             .appendingPathComponent(".config", isDirectory: true)
             .appendingPathComponent("databeets", isDirectory: true)
             .appendingPathComponent("bouncer.toml", isDirectory: false)
             .path
     }
 
-    /// Resolves the bouncer Unix socket path with precedence:
-    /// 1. `BOUNCER_SOCKET` (if set and non-empty)
-    /// 2. `[server] socket_path` in `bouncer.toml`
-    /// 3. `$XDG_STATE_HOME/databeets/bouncer.sock`
-    /// 4. `~/.local/state/databeets/bouncer.sock`
+    /// Resolves the bouncer Unix socket path, ignoring the environment (G6):
+    /// 1. `[server] socket_path` in the default `bouncer.toml` (or `configPath`, for tests)
+    /// 2. `~/.local/state/databeets/bouncer.sock`
+    /// Tests that need another socket pass it explicitly to `UnixSocketHTTPClient(socketPath:)`.
     public static func defaultSocketPath(
-        environment: [String: String] = ProcessInfo.processInfo.environment,
         homeDirectory: String = NSHomeDirectory(),
         configPath: String? = nil
     ) -> String {
-        if let override = environment["BOUNCER_SOCKET"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !override.isEmpty
-        {
-            return expandTilde(override, homeDirectory: homeDirectory)
-        }
-
         let resolvedConfigPath = configPath.map { expandTilde($0, homeDirectory: homeDirectory) }
-            ?? defaultConfigPath(environment: environment, homeDirectory: homeDirectory)
+            ?? defaultConfigPath(homeDirectory: homeDirectory)
         if let tomlSocket = readSocketPathFromTOMLFile(atPath: resolvedConfigPath) {
             return expandTilde(tomlSocket, homeDirectory: homeDirectory)
-        }
-
-        if let xdgState = environment["XDG_STATE_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !xdgState.isEmpty
-        {
-            let expanded = expandTilde(xdgState, homeDirectory: homeDirectory)
-            return URL(fileURLWithPath: expanded, isDirectory: true)
-                .appendingPathComponent("databeets", isDirectory: true)
-                .appendingPathComponent("bouncer.sock", isDirectory: false)
-                .path
         }
         return URL(fileURLWithPath: homeDirectory, isDirectory: true)
             .appendingPathComponent(".local", isDirectory: true)
@@ -294,12 +292,14 @@ public struct UnixSocketHTTPClient: Sendable {
     ) async throws -> UnixHTTPResponse {
         let sockPath = socketPath
         let timeout = timeoutSeconds
+        let identity = identity
         return try await withCheckedThrowingContinuation { continuation in
             Self.ioQueue.async {
                 do {
                     let response = try Self.performRequestSync(
                         socketPath: sockPath,
                         timeoutSeconds: timeout,
+                        identity: identity,
                         method: method,
                         path: path,
                         headers: headers,
@@ -315,12 +315,12 @@ public struct UnixSocketHTTPClient: Sendable {
 
     /// Verifies that the Unix socket and its parent directory are not symlinks, are owned by the
     /// effective user, and have no group/other permissions (`mode & 0o077 == 0`) (T11).
-    static func verifySocketTrust(socketPath: String) throws {
+    /// Only the socket and its parent folder are checked, so other files in that folder (such as the
+    /// server's `bouncer.sock.lock`) do not matter.
+    static func verifySocketTrust(socketPath: String, expectedUID: uid_t = Darwin.geteuid()) throws {
         guard !socketPath.isEmpty, !socketPath.hasSuffix("/"), !socketPath.contains("\0") else {
             throw UnixSocketHTTPError.invalidSocketPath(socketPath)
         }
-
-        let expectedUID = Darwin.geteuid()
 
         var sockStat = stat()
         if Darwin.lstat(socketPath, &sockStat) != 0 {
@@ -420,6 +420,7 @@ public struct UnixSocketHTTPClient: Sendable {
     private static func performRequestSync(
         socketPath: String,
         timeoutSeconds: TimeInterval,
+        identity: SocketIdentity,
         method: String,
         path: String,
         headers: [String: String],
@@ -433,7 +434,8 @@ public struct UnixSocketHTTPClient: Sendable {
         }
 
         // Pre-connect lstat checks on socket and parent directory (T11).
-        try verifySocketTrust(socketPath: socketPath)
+        let expectedUID = identity.currentUID()
+        try verifySocketTrust(socketPath: socketPath, expectedUID: expectedUID)
 
         let deadline = ContinuousClock.now.advanced(
             by: .milliseconds(Int64((timeoutSeconds * 1000).rounded()))
@@ -494,15 +496,12 @@ public struct UnixSocketHTTPClient: Sendable {
         }
 
         // Post-connect peer UID verification (T11).
-        var peerUID: uid_t = 0
-        var peerGID: gid_t = 0
-        if Darwin.getpeereid(fd, &peerUID, &peerGID) != 0 {
+        guard let peerUID = identity.peerUID(fd) else {
             let code = errno
             throw UnixSocketHTTPError.untrustedSocket(
                 "Could not verify socket peer identity (errno \(code): \(String(cString: strerror(code))))"
             )
         }
-        let expectedUID = Darwin.geteuid()
         if peerUID != expectedUID {
             throw UnixSocketHTTPError.untrustedSocket(
                 "Socket peer UID \(peerUID) does not match current user \(expectedUID)"
@@ -626,12 +625,21 @@ public struct UnixSocketHTTPClient: Sendable {
         }
     }
 
+    /// Reads one HTTP response. The loop enforces the size caps itself and stops as soon as the response
+    /// is complete (headers plus `Content-Length` bytes, or the last chunk), so a peer that keeps the
+    /// connection open cannot turn a complete response into a timeout, and an over-long body without
+    /// `Content-Length` is refused as soon as it passes the cap rather than when the peer closes (U15).
     private static func readAll(fd: Int32, deadline: ContinuousClock.Instant) throws -> Data {
         var result = Data()
         var buffer = [UInt8](repeating: 0, count: 16 * 1024)
         let maxWireBytes = maxResponseBytes + maxHeaderBytes
+        var head: ParsedHead?
 
         while true {
+            if let head, try responseIsComplete(result, head: head) {
+                break
+            }
+
             let remainingTime = try remainingSeconds(until: deadline)
             var tv = makeTimeval(seconds: remainingTime)
             _ = Darwin.setsockopt(
@@ -649,6 +657,12 @@ public struct UnixSocketHTTPClient: Sendable {
                 result.append(contentsOf: buffer[0..<received])
                 if result.count > maxWireBytes {
                     throw UnixSocketHTTPError.malformedResponse("Response exceeds 2 MiB limit")
+                }
+                if head == nil {
+                    head = try parseHead(result)
+                    if head == nil && result.count > maxHeaderBytes + 4 {
+                        throw UnixSocketHTTPError.malformedResponse("HTTP response headers exceed limit")
+                    }
                 }
                 continue
             }
@@ -671,7 +685,24 @@ public struct UnixSocketHTTPClient: Sendable {
         return result
     }
 
-    static func parseHTTPResponse(_ raw: Data) throws -> UnixHTTPResponse {
+    /// How the body of a response is delimited.
+    enum BodyFraming: Equatable {
+        case contentLength(Int)
+        case chunked
+        case untilClose
+    }
+
+    struct ParsedHead {
+        let statusCode: Int
+        let reasonPhrase: String
+        let headers: [String: String]
+        /// Offset of the first body byte in the raw response.
+        let bodyStart: Int
+        let framing: BodyFraming
+    }
+
+    /// Parses the status line and headers once the header terminator has arrived; `nil` before that.
+    static func parseHead(_ raw: Data) throws -> ParsedHead? {
         let crlfSep = Data("\r\n\r\n".utf8)
         let lfSep = Data("\n\n".utf8)
 
@@ -684,7 +715,7 @@ public struct UnixSocketHTTPClient: Sendable {
             headerRange = found
             lineSeparator = "\n"
         } else {
-            throw UnixSocketHTTPError.malformedResponse("Missing HTTP header terminator")
+            return nil
         }
 
         let headerData = raw[raw.startIndex..<headerRange.lowerBound]
@@ -723,21 +754,104 @@ public struct UnixSocketHTTPClient: Sendable {
             }
         }
 
-        let bodySlice = Data(raw[headerRange.upperBound..<raw.endIndex])
-        let decodedBody: Data
+        let framing: BodyFraming
         if let te = headers["transfer-encoding"]?.lowercased(), te.contains("chunked") {
-            decodedBody = try decodeChunkedBody(bodySlice)
-        } else if let lengthStr = headers["content-length"], let expected = Int(lengthStr), expected >= 0 {
+            framing = .chunked
+        } else if let lengthStr = headers["content-length"] {
+            // Repeated headers are joined with ", "; accept them only if every value is the same.
+            let values = Set(lengthStr.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
+            guard values.count == 1, let only = values.first,
+                  !only.isEmpty, only.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let expected = Int(only)
+            else {
+                throw UnixSocketHTTPError.malformedResponse("Invalid Content-Length: \(lengthStr)")
+            }
             if expected > maxResponseBytes {
                 throw UnixSocketHTTPError.malformedResponse("Response body exceeds 2 MiB limit")
             }
+            framing = .contentLength(expected)
+        } else {
+            framing = .untilClose
+        }
+
+        return ParsedHead(
+            statusCode: statusCode,
+            reasonPhrase: reasonPhrase,
+            headers: headers,
+            bodyStart: raw.distance(from: raw.startIndex, to: headerRange.upperBound),
+            framing: framing
+        )
+    }
+
+    /// True once the whole body has arrived; throws as soon as the body passes the size cap.
+    private static func responseIsComplete(_ raw: Data, head: ParsedHead) throws -> Bool {
+        let bodyCount = raw.count - head.bodyStart
+        switch head.framing {
+        case .contentLength(let expected):
+            return bodyCount >= expected
+        case .untilClose:
+            if bodyCount > maxResponseBytes {
+                throw UnixSocketHTTPError.malformedResponse("Response body exceeds 2 MiB limit")
+            }
+            return false
+        case .chunked:
+            // Chunk-size lines add framing on top of the payload; allow for it before refusing.
+            if bodyCount > maxResponseBytes + maxHeaderBytes {
+                throw UnixSocketHTTPError.malformedResponse("Response body exceeds 2 MiB limit")
+            }
+            return chunkedBodyIsComplete(raw.suffix(from: raw.startIndex + head.bodyStart))
+        }
+    }
+
+    /// Walks the chunk framing without copying; true when the last (zero) chunk and the final empty
+    /// line have arrived. Malformed framing returns false: the parser reports it once the peer closes.
+    static func chunkedBodyIsComplete(_ data: Data) -> Bool {
+        let crlf = Data("\r\n".utf8)
+        var index = data.startIndex
+        while index < data.endIndex {
+            guard let lineEnd = data.range(of: crlf, in: index..<data.endIndex),
+                  let sizeLine = String(data: data[index..<lineEnd.lowerBound], encoding: .ascii),
+                  let size = Int(
+                      sizeLine.split(separator: ";", maxSplits: 1).first?
+                          .trimmingCharacters(in: .whitespaces) ?? "",
+                      radix: 16
+                  ),
+                  size >= 0
+            else {
+                return false
+            }
+            index = lineEnd.upperBound
+            if size == 0 {
+                // No trailers: an empty line follows at once. With trailers: they end with an empty line.
+                if data[index...].starts(with: crlf) { return true }
+                return data.range(of: Data("\r\n\r\n".utf8), in: index..<data.endIndex) != nil
+            }
+            guard size <= data.distance(from: index, to: data.endIndex) - 2 else {
+                return false
+            }
+            index = data.index(index, offsetBy: size + 2)
+        }
+        return false
+    }
+
+    static func parseHTTPResponse(_ raw: Data) throws -> UnixHTTPResponse {
+        guard let head = try parseHead(raw) else {
+            throw UnixSocketHTTPError.malformedResponse("Missing HTTP header terminator")
+        }
+
+        let bodySlice = Data(raw[(raw.startIndex + head.bodyStart)..<raw.endIndex])
+        let decodedBody: Data
+        switch head.framing {
+        case .chunked:
+            decodedBody = try decodeChunkedBody(bodySlice)
+        case .contentLength(let expected):
             if bodySlice.count < expected {
                 throw UnixSocketHTTPError.malformedResponse(
                     "Truncated body: expected \(expected) bytes, got \(bodySlice.count)"
                 )
             }
             decodedBody = Data(bodySlice.prefix(expected))
-        } else {
+        case .untilClose:
             if bodySlice.count > maxResponseBytes {
                 throw UnixSocketHTTPError.malformedResponse("Response body exceeds 2 MiB limit")
             }
@@ -749,9 +863,9 @@ public struct UnixSocketHTTPClient: Sendable {
         }
 
         return UnixHTTPResponse(
-            statusCode: statusCode,
-            reasonPhrase: reasonPhrase,
-            headers: headers,
+            statusCode: head.statusCode,
+            reasonPhrase: head.reasonPhrase,
+            headers: head.headers,
             body: decodedBody
         )
     }
@@ -779,7 +893,9 @@ public struct UnixSocketHTTPClient: Sendable {
             if chunkSize == 0 {
                 break
             }
-            if result.count + chunkSize > maxResponseBytes {
+            // Subtract instead of adding: `result.count + chunkSize` overflows (and traps) for a chunk
+            // size near Int.max after a non-empty chunk (U15).
+            guard chunkSize <= maxResponseBytes - result.count else {
                 throw UnixSocketHTTPError.malformedResponse("Response body exceeds 2 MiB limit")
             }
             guard let chunkEnd = data.index(index, offsetBy: chunkSize, limitedBy: data.endIndex) else {

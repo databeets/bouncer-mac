@@ -1,0 +1,9 @@
+HTTP/1.1 200 OK
+Server: BaseHTTP/0.6 Python/3.13.2
+Date: Sun, 20 Dec 2026 07:09:14 GMT
+Content-Type: application/json
+Content-Length: 59
+Cache-Control: no-store
+Connection: close
+
+{"ok":true,"version":"0.1.2","providers":2,"audit_ok":true}
