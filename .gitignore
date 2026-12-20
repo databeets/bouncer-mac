@@ -1,0 +1,25 @@
+# macOS & Editors
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+
+# Secrets & local config
+.env*
+*.token
+*.log
+
+# Swift Package Manager & Build Artifacts
+.build/
+.swiftpm/
+build/
+dist/
+DerivedData/
+*.xcresult
+*.dSYM
+*.dSYM.zip
+
+# Local overrides
+.claude/worktrees/
+.claude/settings.local.json
